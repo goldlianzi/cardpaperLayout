@@ -1,0 +1,1027 @@
+/* 主逻辑：状态、零件表、预览、导出。 */
+(function () {
+  'use strict';
+  const $ = (s, r = document) => r.querySelector(s);
+  const PAGE_W = 210, PAGE_H = 297;
+
+  const state = {
+    unit: 'cm',
+    parts: [], // { id, shape, wmm, hmm, qty, radius, thumb, raw, group }
+    groups: [], // 份（按颜色或手动添加），每份单独排版、单独换纸打印
+    svgPages: [], // 粘贴的 SVG 模板：[{ svg, wmm, hmm }]
+  };
+  let idSeq = 1;
+  let layoutCache = null;
+  let previewTimer = null;
+  let ocrBusy = false;
+
+  const TEMPLATE_TEXT = [
+    '说明：竖折痕＝折线从上到下（把宽度分段）；横折痕＝折线从左到右（把高度分段）；左/右留是竖线，上/下留是横线；对角线＝左上到右下',
+    '零件\t颜色\t规格\t数量\t折痕细节',
+    '粉色四联底板\t粉色\t22 × 8\t1\t3 条竖向折痕（折线从上到下，把宽度分成 4 段），每段 5.5 cm',
+    '小正方形斜撑\t白色\t6 × 6\t2\t左留 1 cm 竖折痕（折线距左边 1 cm）、底留 1 cm 横折痕（折线距底边 1 cm）、对角线折痕（左上到右下）',
+    '大正方形斜撑\t白色\t10 × 10\t1\t左留 1 cm 竖折痕（折线距左边 1 cm）、底留 1 cm 横折痕（折线距底边 1 cm）、对角线折痕（左上到右下）',
+    '长条支撑\t白色\t3 × 9\t2\t无折痕',
+  ].join('\n');
+
+  /* ---------------- 单位换算 ---------------- */
+  function toMm(v) { return state.unit === 'mm' ? v : v * 10; }
+  function fromMm(mm) { return state.unit === 'mm' ? mm : mm / 10; }
+  function fmtNum(mmValue) {
+    if (mmValue == null || isNaN(mmValue)) return '';
+    const v = Math.round(fromMm(mmValue) * 10) / 10;
+    return String(v);
+  }
+  function unitLabel() { return state.unit === 'mm' ? 'mm' : 'cm'; }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  const r2 = v => Math.round(v * 100) / 100;
+
+  /* ---------------- 份（按颜色或手动分份） ---------------- */
+  function ensureGroup(name) {
+    const g = String(name || '').trim();
+    if (g && !state.groups.includes(g)) state.groups.push(g);
+    return g;
+  }
+
+  function newGroupName() {
+    let n = state.groups.length + 1;
+    while (state.groups.includes(`第 ${n} 份`)) n++;
+    return `第 ${n} 份`;
+  }
+
+  /** OCR / 一般文字 / 加一行：接到最近的一份；还没有份就新建第 1 份。 */
+  function currentAddGroup() {
+    if (state.groups.length) return state.groups[state.groups.length - 1];
+    return ensureGroup('第 1 份');
+  }
+
+  /** 清理已经空的“第 N 份”；颜色等有名字的份保留，方便把零件挪回去。 */
+  function pruneGroups() {
+    const used = new Set(state.parts.map(p => p.group).filter(Boolean));
+    state.groups = state.groups.filter(g => used.has(g) || !/^第\s*\d+\s*份$/.test(g));
+  }
+
+  function groupOptions(cur) {
+    const names = state.groups.slice();
+    if (cur && !names.includes(cur)) names.push(cur);
+    return names.map(n => `<option value="${escAttr(n)}"${n === cur ? ' selected' : ''}>${escAttr(n)}</option>`).join('') +
+      '<option value="__new__">＋ 新的一份</option>';
+  }
+
+  /* ---------------- 零件表 ---------------- */
+  const partsBody = () => $('#partsBody');
+  const escAttr = v => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+
+  function foldSummary(p) {
+    const f = p.folds;
+    const cut = p.cutsSpec && window.CardParse
+      ? window.CardParse.cutBrief(p.cutsSpec, p.wmm, p.hmm) : '';
+    let fs = '';
+    if (!f) {
+      fs = p.foldText
+        ? (/无折痕|不折|没有折痕/.test(p.foldText) ? '无' : (cut ? '' : '?'))
+        : '';
+    } else {
+      const bits = [];
+      if (f.vert.length) bits.push('竖' + f.vert.length);
+      if (f.horiz.length) bits.push('横' + f.horiz.length);
+      if (f.diag) bits.push('对角');
+      fs = bits.join('·');
+    }
+    return [fs, cut].filter(Boolean).join('·');
+  }
+
+  function cutsGeometry(p) {
+    if (!p || !p.cutsSpec || !window.CardParse) return null;
+    return window.CardParse.buildCuts(p.cutsSpec, p.wmm, p.hmm);
+  }
+
+  function foldTitle(p) {
+    const bits = [];
+    if (p.name) bits.push(p.name);
+    if (p.foldText) bits.push(p.foldText);
+    return bits.join('｜');
+  }
+
+  function renderTable() {
+    const body = partsBody();
+    body.innerHTML = '';
+    if (!state.parts.length) {
+      body.innerHTML = state.svgPages.length
+        ? '<tr class="empty-row"><td colspan="10">当前是 SVG 模板模式：右侧按代码原样 1:1 输出，不需要零件表。要回到自动排版，点下方“退出 SVG 模板”。</td></tr>'
+        : '<tr class="empty-row"><td colspan="10">还没有零件，上传图片或粘贴文字清单开始。</td></tr>';
+      $('#partCount').textContent = state.svgPages.length ? `（SVG 模板 ${state.svgPages.length} 页）` : '';
+      renderGroupBar();
+      updateHint();
+      return;
+    }
+    for (const p of state.parts) {
+      const tr = document.createElement('tr');
+      tr.dataset.id = String(p.id);
+      const thumb = p.thumb
+        ? `<img src="${p.thumb}" alt=""${p.raw ? ` title="识别原文：${p.raw}"` : ''}>`
+        : (p.raw ? `<span class="thumb-none" title="识别原文：${escAttr(p.raw)}">?</span>` : '<span class="thumb-none">–</span>');
+      const f = foldSummary(p);
+      tr.innerHTML =
+        `<td class="no-cell" title="机关 ${p.mech || '?'} 的第 ${p.no || '?'} 个组件">${partLabel(p) || '–'}</td>` +
+        `<td class="thumb">${thumb}</td>` +
+        `<td><select data-field="shape">` +
+        `<option value="rect">矩形</option>` +
+        `<option value="circle">圆形</option>` +
+        `<option value="rounded">圆角</option>` +
+        `</select></td>` +
+        `<td><input class="num" data-field="w" type="number" min="0.1" step="0.1" value="${fmtNum(p.wmm)}"></td>` +
+        `<td><input class="num" data-field="h" type="number" min="0.1" step="0.1" value="${fmtNum(p.hmm)}" ${p.shape === 'circle' ? 'disabled' : ''}></td>` +
+        `<td><input class="num" data-field="qty" type="number" min="0" step="1" value="${p.qty}"></td>` +
+        `<td><select data-field="group" title="调整这个零件属于哪一份">${groupOptions(p.group || '第 1 份')}</select></td>` +
+        `<td class="fold-cell" title="${escAttr(foldTitle(p))}">${f || ''}</td>` +
+        `<td><input class="num" data-field="radius" type="number" min="0" step="0.5" value="${fmtNum(p.radius || 0)}" ${p.shape !== 'rounded' ? 'disabled' : ''}></td>` +
+        `<td><button class="icon-btn" data-action="del" title="删除此行">✕</button></td>`;
+      tr.querySelector('select').value = p.shape;
+      body.appendChild(tr);
+    }
+    updateCount();
+    updateHint();
+  }
+
+  function updateCount() {
+    const total = state.parts.reduce((s, p) => s + (p.qty || 0), 0);
+    const groups = new Set(state.parts.map(p => p.group).filter(Boolean));
+    const mechs = new Set(state.parts.map(p => p.mech).filter(Boolean));
+    $('#partCount').textContent = state.parts.length
+      ? `（${state.parts.length} 种 / 共 ${total} 块` +
+        (mechs.size > 1 ? ` / ${mechs.size} 个机关` : '') +
+        (groups.size > 1 ? ` / ${groups.size} 份` : '') + '）'
+      : '';
+    renderGroupBar();
+    renderMechBar();
+  }
+
+  /** 机关名：每个机关一个可编辑的小标签，标号会变成“名字-序号”。 */
+  function renderMechBar() {
+    const bar = $('#mechBar');
+    if (!bar) return;
+    const visible = state.parts.length > 0 && !state.svgPages.length;
+    bar.hidden = !visible;
+    if (!visible) { bar.innerHTML = ''; return; }
+    const map = new Map();
+    for (const p of state.parts) {
+      if (!p.mech) continue;
+      if (!map.has(p.mech)) map.set(p.mech, { name: '', rows: 0, blocks: 0 });
+      const m = map.get(p.mech);
+      m.rows++;
+      m.blocks += p.qty || 0;
+      if (!m.name && p.mechName) m.name = p.mechName;
+    }
+    const nums = [...map.keys()].sort((a, b) => a - b);
+    bar.innerHTML = '<span>机关：</span>' + nums.map(n => {
+      const m = map.get(n);
+      return `<span class="mech-chip" title="机关 ${n} · ${m.rows} 种 / ${m.blocks} 块">` +
+        `<span class="mech-tag">机关 ${n}</span>` +
+        `<input type="text" data-mech="${n}" value="${escAttr(m.name)}" placeholder="起个名字" maxlength="12" ` +
+        `title="给机关 ${n} 起名，标号会变成“名字-序号”">` +
+        `</span>`;
+    }).join('');
+  }
+
+  /** 份概览：每份一个标签，点 ✕ 清空这一份。 */
+  function renderGroupBar() {
+    const bar = $('#groupBar');
+    if (!bar) return;
+    const visible = state.groups.length > 0 && !state.svgPages.length;
+    bar.hidden = !visible;
+    if (!visible) { bar.innerHTML = ''; return; }
+    const blocks = new Map();
+    const rows = new Map();
+    for (const p of state.parts) {
+      const g = p.group || '第 1 份';
+      blocks.set(g, (blocks.get(g) || 0) + (p.qty || 0));
+      rows.set(g, (rows.get(g) || 0) + 1);
+    }
+    bar.innerHTML = '<span>份：</span>' + state.groups.map(g => {
+      const n = blocks.get(g) || 0;
+      const r = rows.get(g) || 0;
+      return `<span class="group-chip" title="${escAttr(g)} · ${r} 行">` +
+        `<span class="group-dot" style="background:${groupTint({ group: g })}"></span>` +
+        `${escAttr(g)} · ${n} 块` +
+        `<button type="button" data-group="${escAttr(g)}" title="清空「${escAttr(g)}」这份">✕</button></span>`;
+    }).join('');
+  }
+
+  function updateHint() {
+    if (state.svgPages.length) {
+      $('#tableHint').textContent = 'SVG 模板模式 · 按 1:1 原样输出。';
+      return;
+    }
+    $('#tableHint').textContent =
+      '当前单位：' + (state.unit === 'mm' ? '毫米' : '厘米') +
+      ' · 圆形“宽”即直径 · 折痕方向见示例模板。';
+  }
+
+  function partById(id) { return state.parts.find(p => p.id === id); }
+
+  /** 标号：机关名（没名字用机关号）-行号，比如 弹出卡-3。 */
+  function partLabel(p) {
+    if (!p || !(p.mech > 0) || !(p.no > 0)) return '';
+    const nm = String(p.mechName || '').trim();
+    return (nm || p.mech) + '-' + p.no;
+  }
+  /** 新机关号 = 现有最大机关号 + 1。 */
+  function nextMechNo() {
+    let m = 0;
+    for (const p of state.parts) if (p.mech > m) m = p.mech;
+    return m + 1;
+  }
+
+  /** 用 Canvas 量文字宽度（mm），用于把尺寸排在标号右边。 */
+  let measureCtx = null;
+  function textWidthMm(text, fontMm, bold) {
+    if (!measureCtx) {
+      measureCtx = document.createElement('canvas').getContext('2d');
+    }
+    measureCtx.font = (bold ? '600 ' : '') + '100px "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif';
+    return measureCtx.measureText(String(text || '')).width * fontMm / 100;
+  }
+
+  partsBody().addEventListener('input', e => {
+    const input = e.target.closest('input[data-field]');
+    if (!input) return;
+    const tr = input.closest('tr');
+    const p = partById(Number(tr.dataset.id));
+    if (!p) return;
+    const field = input.dataset.field;
+    const v = parseFloat(input.value);
+    const val = isNaN(v) ? 0 : v;
+    if (field === 'w') {
+      p.wmm = Math.max(0, toMm(val));
+      if (p.shape === 'circle') {
+        p.hmm = p.wmm;
+        const hInput = tr.querySelector('input[data-field="h"]');
+        if (hInput) hInput.value = fmtNum(p.hmm);
+      }
+    } else if (field === 'h') {
+      p.hmm = Math.max(0, toMm(val));
+    } else if (field === 'qty') {
+      p.qty = Math.max(0, Math.min(500, Math.round(val)));
+    } else if (field === 'radius') {
+      p.radius = Math.max(0, toMm(val));
+    }
+    updateCount();
+    scheduleRender();
+  });
+
+  partsBody().addEventListener('change', e => {
+    const groupSel = e.target.closest('select[data-field="group"]');
+    if (groupSel) {
+      const tr = groupSel.closest('tr');
+      const p = partById(Number(tr.dataset.id));
+      if (!p) return;
+      const v = groupSel.value;
+      if (!v) { renderTable(); return; }
+      p.group = v === '__new__' ? ensureGroup(newGroupName()) : v;
+      pruneGroups();
+      renderTable();
+      scheduleRender();
+      return;
+    }
+    const sel = e.target.closest('select[data-field="shape"]');
+    if (!sel) return;
+    const tr = sel.closest('tr');
+    const p = partById(Number(tr.dataset.id));
+    if (!p) return;
+    p.shape = sel.value;
+    if (p.shape === 'circle') p.hmm = p.wmm;
+    renderTable();
+    scheduleRender();
+  });
+
+  partsBody().addEventListener('click', e => {
+    const btn = e.target.closest('button[data-action="del"]');
+    if (!btn) return;
+    const tr = btn.closest('tr');
+    state.parts = state.parts.filter(p => p.id !== Number(tr.dataset.id));
+    pruneGroups();
+    renderTable();
+    scheduleRender();
+  });
+
+  /* ---------------- 排版计算 ---------------- */
+  function readParams() {
+    return {
+      margin: clamp(parseFloat($('#marginInput').value) || 10, 4, 30),
+      gap: clamp(parseFloat($('#gapInput').value) || 0, 0, 20),
+      allowRotate: $('#rotateInput').checked,
+      showLabels: $('#labelInput').checked,
+      showPartNo: $('#partNoInput').checked,
+      showInfo: $('#infoInput').checked,
+      showList: $('#listInput').checked,
+      unit: state.unit,
+    };
+  }
+
+  function computeLayout() {
+    const params = readParams();
+    const opts = {
+      pageW: PAGE_W, pageH: PAGE_H,
+      margin: params.margin, gap: params.gap, allowRotate: params.allowRotate,
+    };
+
+    // 按份分组：每份从新的一页开始排（不同颜色纸分开打印）
+    const byGroup = new Map();
+    for (const p of state.parts) {
+      const g = p.group || '第 1 份';
+      if (!byGroup.has(g)) byGroup.set(g, []);
+      byGroup.get(g).push(p);
+    }
+    const order = state.groups.filter(g => byGroup.has(g));
+    for (const g of byGroup.keys()) if (!order.includes(g)) order.push(g);
+
+    const pages = [];
+    const oversized = [];
+    for (const g of order) {
+      const instances = [];
+      for (const p of byGroup.get(g)) {
+        const qty = Math.floor(p.qty || 0);
+        if (qty <= 0 || !(p.wmm > 0) || !(p.hmm > 0)) continue;
+        for (let i = 0; i < qty; i++) instances.push({ w: p.wmm, h: p.hmm, ref: p });
+      }
+      if (!instances.length) continue;
+      const res = window.CardPacker.layout(instances, opts);
+      for (const pg of res.pages) { pg.group = g; pages.push(pg); }
+      for (const it of res.oversized) oversized.push({ ref: it.ref, w: it.w, h: it.h, group: g });
+    }
+
+    return {
+      result: {
+        pages, oversized,
+        usable: { w: PAGE_W - params.margin * 2, h: PAGE_H - params.margin * 2 },
+        margin: params.margin, gap: params.gap,
+      },
+      params,
+    };
+  }
+
+  function scheduleRender() {
+    if (previewTimer) clearTimeout(previewTimer);
+    previewTimer = setTimeout(renderPreview, 160);
+  }
+
+  /* ---------------- 预览 ---------------- */
+  function renderPreview() {
+    syncSvgModeUI();
+    if (state.svgPages.length) { renderSvgPreview(); return; }
+    layoutCache = computeLayout();
+    const { result, params } = layoutCache;
+
+    const stats = $('#stats');
+    const warn = $('#warnings');
+    const pagesEl = $('#pages');
+
+    if (!result.pages.length) {
+      stats.innerHTML = '';
+      pagesEl.innerHTML = '<p class="empty">先添加零件，这里会显示排版预览。</p>';
+    } else {
+      const pieceTotal = result.pages.reduce((s, pg) => s + pg.items.length, 0);
+      const groupCount = new Set(result.pages.map(pg => pg.group).filter(Boolean)).size;
+      const pills = result.pages.map((pg, i) => {
+        const util = Math.round(pg.area / pg.usableArea * 100);
+        return `<span class="stat-pill">第${i + 1}页 <b>${util}%</b></span>`;
+      }).join('');
+      stats.innerHTML =
+        `<span class="stat-pill">共 <b>${pieceTotal}</b> 块</span>` +
+        `<span class="stat-pill">共 <b>${result.pages.length}</b> 页</span>` +
+        (groupCount > 1 ? `<span class="stat-pill">共 <b>${groupCount}</b> 份</span>` : '') + pills;
+
+      pagesEl.innerHTML = '';
+      result.pages.forEach((pg, i) => {
+        const card = document.createElement('div');
+        card.className = 'page-card';
+        card.dataset.ar = String(PAGE_W / PAGE_H);
+        const head = `第 ${i + 1} 页` + (groupCount > 1 && pg.group ? ` · ${pg.group}` : '');
+        card.dataset.title = head + ' · 点击放大';
+        card.title = '点击放大';
+        card.innerHTML = `<div class="page-head">${escAttr(head)}</div>` + pageSvg(pg, params);
+        pagesEl.appendChild(card);
+      });
+
+      // 末尾的零件清单页（按机关分组，含全部零件）
+      const listPages = params.showList && window.CardExport && window.CardExport.buildListPages
+        ? window.CardExport.buildListPages(state.parts, { unit: state.unit }) : [];
+      listPages.forEach((lp, i) => {
+        const card = document.createElement('div');
+        card.className = 'page-card';
+        card.dataset.ar = String(PAGE_W / PAGE_H);
+        const head = `零件清单 ${i + 1}/${listPages.length}`;
+        card.dataset.title = head + ' · 点击放大';
+        card.title = '点击放大';
+        card.innerHTML = `<div class="page-head">${escAttr(head)}</div>` + listPageSvg(lp);
+        pagesEl.appendChild(card);
+      });
+      if (listPages.length) {
+        stats.innerHTML += `<span class="stat-pill">清单 <b>${listPages.length}</b> 页</span>`;
+      }
+    }
+
+    // 警告：超尺寸 / 无效尺寸
+    const msgs = [];
+    if (result.oversized.length) {
+      const grouped = new Map();
+      for (const it of result.oversized) {
+        const key = it.ref.id + '|' + (it.group || '');
+        grouped.set(key, (grouped.get(key) || 0) + 1);
+      }
+      for (const [key, count] of grouped) {
+        const id = Number(key.split('|')[0]);
+        const p = partById(id);
+        if (!p) continue;
+        const where = p.group ? `「${p.group}」里 ` : '';
+        msgs.push(`${where}「${fmtNum(p.wmm)}×${fmtNum(p.hmm)} ${unitLabel()}」有 ${count} 块超出 A4 可排区域，未排入。`);
+      }
+    }
+    const invalid = state.parts.filter(p => p.qty > 0 && (!(p.wmm > 0) || !(p.hmm > 0)));
+    if (invalid.length) msgs.push(`有 ${invalid.length} 个零件尺寸无效（宽/高需大于 0）。`);
+    warn.innerHTML = msgs.map(m => `<p>${m}</p>`).join('');
+
+    const canExport = !!(result.pages.length && window.CardExport && window.jspdf);
+    $('#pdfBtn').disabled = !canExport;
+  }
+
+  function dimText(p) { return `${fmtNum(p.wmm)}×${fmtNum(p.hmm)}`; }
+
+  /** 零件内部的折痕线（虚线）。it.rotated 时按 90° 顺时针变换到页面坐标。 */
+  function foldLineSvg(it) {
+    const p = it.ref;
+    const f = p && p.folds;
+    if (!f || p.shape === 'circle' || !(p.wmm > 0) || !(p.hmm > 0)) return '';
+    const W = p.wmm, H = p.hmm;
+    const map = it.rotated
+      ? (u, v) => [it.x + (H - v), it.y + u]
+      : (u, v) => [it.x + u, it.y + v];
+    const style = 'stroke="#5a6473" stroke-width="0.3" stroke-dasharray="2.2 1.8" fill="none"';
+    let s = '';
+    const line = (u1, v1, u2, v2) => {
+      const a = map(u1, v1), b = map(u2, v2);
+      s += `<line x1="${r2(a[0])}" y1="${r2(a[1])}" x2="${r2(b[0])}" y2="${r2(b[1])}" ${style}/>`;
+    };
+    for (const c of f.vert) line(c, 0, c, H);
+    for (const c of f.horiz) line(0, c, W, c);
+    if (f.diag) line(0, 0, W, H);
+    return s;
+  }
+
+  /** 零件内部的镂空（白色挖空）和切口（沿边往里切的细线）。 */
+  function cutSvg(it) {
+    const p = it.ref;
+    if (!p || !p.cutsSpec || p.shape === 'circle' || !(p.wmm > 0) || !(p.hmm > 0)) return '';
+    const g = cutsGeometry(p);
+    if (!g || (!g.holes.length && !g.slots.length)) return '';
+    const W = p.wmm, H = p.hmm;
+    const tf = it.rotated
+      ? `translate(${r2(it.x + H)} ${r2(it.y)}) rotate(90)`
+      : `translate(${r2(it.x)} ${r2(it.y)})`;
+    let s = `<g transform="${tf}">`;
+    for (const h of g.holes) {
+      s += `<rect x="${r2(h.x)}" y="${r2(h.y)}" width="${r2(h.w)}" height="${r2(h.h)}" fill="#ffffff" stroke="#2b3442" stroke-width="0.45"/>`;
+    }
+    for (const sl of g.slots) {
+      const o = sl.offset, d = sl.depth, m = sl.mouth || 0;
+      let path;
+      if (m > 0.25) {
+        const a = r2(o - m / 2), b = r2(o + m / 2);
+        if (sl.side === 'left') path = `M 0 ${a} L ${r2(d)} ${a} L ${r2(d)} ${b} L 0 ${b}`;
+        else if (sl.side === 'right') path = `M ${r2(W)} ${a} L ${r2(W - d)} ${a} L ${r2(W - d)} ${b} L ${r2(W)} ${b}`;
+        else if (sl.side === 'top') path = `M ${a} 0 L ${a} ${r2(d)} L ${b} ${r2(d)} L ${b} 0`;
+        else path = `M ${a} ${r2(H)} L ${a} ${r2(H - d)} L ${b} ${r2(H - d)} L ${b} ${r2(H)}`;
+      } else if (sl.side === 'left') path = `M 0 ${r2(o)} L ${r2(d)} ${r2(o)}`;
+      else if (sl.side === 'right') path = `M ${r2(W)} ${r2(o)} L ${r2(W - d)} ${r2(o)}`;
+      else if (sl.side === 'top') path = `M ${r2(o)} 0 L ${r2(o)} ${r2(d)}`;
+      else path = `M ${r2(o)} ${r2(H)} L ${r2(o)} ${r2(H - d)}`;
+      s += `<path d="${path}" fill="none" stroke="#2b3442" stroke-width="0.35"/>`;
+    }
+    return s + '</g>';
+  }
+
+
+  /* ---------------- SVG 模板模式 ---------------- */
+  function syncSvgModeUI() {
+    const on = state.svgPages.length > 0;
+    ['#marginInput', '#gapInput', '#rotateInput', '#labelInput', '#partNoInput', '#infoInput', '#listInput'].forEach(sel => { $(sel).disabled = on; });
+    document.querySelectorAll('input[name="unit"]').forEach(r => { r.disabled = on; });
+    $('#addRowBtn').disabled = on;
+    $('#mergeBtn').disabled = on;
+    $('#templateBtn').disabled = on;
+    $('#svgExitBtn').hidden = !on;
+  }
+
+  function renderSvgPreview() {
+    layoutCache = null;
+    const pages = state.svgPages;
+    const stats = $('#stats');
+    const warn = $('#warnings');
+    const pagesEl = $('#pages');
+
+    stats.innerHTML =
+      `<span class="stat-pill">SVG 模板 <b>${pages.length}</b> 页</span>` +
+      pages.map((pg, i) => `<span class="stat-pill">第${i + 1}页 <b>${pg.wmm}×${pg.hmm}</b> mm</span>`).join('');
+
+    const msgs = [];
+    pages.forEach((pg, i) => {
+      if (pg.wmm > PAGE_W + 0.2 || pg.hmm > PAGE_H + 0.2) {
+        msgs.push(`第 ${i + 1} 页是 ${pg.wmm}×${pg.hmm} mm，超出 A4（210×297 mm），超出部分打印时会被裁掉。`);
+      }
+    });
+    warn.innerHTML = msgs.map(m => `<p>${m}</p>`).join('');
+
+    pagesEl.innerHTML = '';
+    pages.forEach((pg, i) => {
+      const card = document.createElement('div');
+      card.className = 'page-card';
+      card.dataset.ar = String(pg.wmm / pg.hmm);
+      card.dataset.title = `第 ${i + 1} 页 · ${pg.wmm}×${pg.hmm} mm · 点击放大`;
+      card.title = '点击放大';
+      const w = Math.min(100, pg.wmm / PAGE_W * 100).toFixed(2);
+      const h = Math.min(100, pg.hmm / PAGE_H * 100).toFixed(2);
+      card.innerHTML =
+        `<div class="page-head">第 ${i + 1} 页 · ${pg.wmm}×${pg.hmm} mm</div>` +
+        `<div class="svg-frame"><img src="${window.CardSvgTemplate.dataUrl(pg.svg)}" ` +
+        `alt="SVG 模板第 ${i + 1} 页" style="width:${w}%;height:${h}%"></div>`;
+      pagesEl.appendChild(card);
+    });
+
+    $('#pdfBtn').disabled = !(window.CardExport && window.jspdf && pages.length);
+  }
+
+  function enterSvgMode(pages) {
+    const had = state.parts.length || state.svgPages.length;
+    state.svgPages = pages;
+    state.parts = [];
+    state.groups = [];
+    renderTable();
+    renderPreview();
+    return had;
+  }
+
+  function exitSvgMode() {
+    if (!state.svgPages.length) return false;
+    state.svgPages = [];
+    renderTable();
+    renderPreview();
+    return true;
+  }
+
+  /** 清空全部记录（零件、份、SVG 模板），排版参数保留。 */
+  function clearAllRecords() {
+    state.parts = [];
+    state.groups = [];
+    state.svgPages = [];
+    layoutCache = null;
+    renderTable();
+    renderPreview();
+    const status = $('#ocrStatus');
+    status.hidden = false;
+    status.textContent = '已清空。';
+  }
+
+  /* ---------------- 点击预览放大 ---------------- */
+  function openLightbox(node, title, ar) {
+    const lb = $('#lightbox'), stage = $('#lbStage');
+    const clone = node.cloneNode(true);
+    clone.removeAttribute('class');
+    clone.style.width = '';
+    clone.style.height = '';
+    stage.innerHTML = '';
+    stage.appendChild(clone);
+    const vw = Math.min(window.innerWidth * 0.94, 1500);
+    const vh = window.innerHeight * 0.86;
+    let w = vw, h = w / (ar > 0 ? ar : PAGE_W / PAGE_H);
+    if (h > vh) { h = vh; w = h * (ar > 0 ? ar : PAGE_W / PAGE_H); }
+    stage.style.width = Math.round(w) + 'px';
+    stage.style.height = Math.round(h) + 'px';
+    $('#lbTitle').textContent = title || '';
+    lb.hidden = false;
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeLightbox() {
+    $('#lightbox').hidden = true;
+    $('#lbStage').innerHTML = '';
+    document.body.style.overflow = '';
+  }
+
+  /* 份的颜色只用于预览区分纸张，PDF 不印底色 */
+  const GROUP_TINTS = [
+    ['粉', '#fbe3ee'], ['红', '#fbe3e3'], ['橙', '#fdeedd'], ['黄', '#fcf6d8'],
+    ['绿', '#e6f4e2'], ['蓝', '#e3edfb'], ['紫', '#f0e5fa'], ['灰', '#eef0f3'],
+    ['黑', '#e9e9e9'], ['米', '#f7f1e6'], ['白', '#ffffff'],
+  ];
+  function groupTint(p) {
+    const g = p.group || '';
+    for (const [k, c] of GROUP_TINTS) if (g.includes(k)) return c;
+    return '#fbf8f1';
+  }
+
+  function pageSvg(pg, params) {
+    const m = params.margin;
+    let s = `<svg viewBox="0 0 ${PAGE_W} ${PAGE_H}" preserveAspectRatio="xMidYMid meet" class="page-svg" xmlns="http://www.w3.org/2000/svg">`;
+    s += `<rect x="0" y="0" width="${PAGE_W}" height="${PAGE_H}" fill="#ffffff"/>`;
+    s += `<rect x="${m}" y="${m}" width="${PAGE_W - m * 2}" height="${PAGE_H - m * 2}" fill="none" stroke="#d3dbe6" stroke-width="0.3" stroke-dasharray="2 1.6"/>`;
+
+    for (const it of pg.items) {
+      const p = it.ref;
+      const style = `fill="${groupTint(p)}" stroke="#2b3442" stroke-width="0.45"`;
+      if (p.shape === 'circle') {
+        s += `<circle cx="${r2(it.x + it.w / 2)}" cy="${r2(it.y + it.h / 2)}" r="${r2(it.w / 2)}" ${style}/>`;
+      } else if (p.shape === 'rounded') {
+        const rad = Math.min(p.radius || 0, it.w / 2, it.h / 2);
+        s += `<rect x="${r2(it.x)}" y="${r2(it.y)}" width="${r2(it.w)}" height="${r2(it.h)}" rx="${r2(rad)}" ${style}/>`;
+      } else {
+        s += `<rect x="${r2(it.x)}" y="${r2(it.y)}" width="${r2(it.w)}" height="${r2(it.h)}" ${style}/>`;
+      }
+      s += foldLineSvg(it);
+      s += cutSvg(it);
+      // 标号和尺寸都放在零件外侧左上角，同一行排开
+      const lb = params.showPartNo ? partLabel(p) : '';
+      const dim = params.showLabels ? dimText(p) : '';
+      if (lb || dim) {
+        let tx = it.x + 0.6;
+        const ty = it.y - 1.1;
+        if (lb) {
+          s += `<text x="${r2(tx)}" y="${r2(ty)}" font-size="3" font-weight="600" fill="#2b3442">${escAttr(lb)}</text>`;
+          tx += textWidthMm(lb, 3, true) + 1.6;
+        }
+        if (dim) s += `<text x="${r2(tx)}" y="${r2(ty)}" font-size="2.6" fill="#7d8794">${dim}</text>`;
+      }
+    }
+
+    const legend = window.CardExport && window.CardExport.legendFor
+      ? window.CardExport.legendFor(pg, params) : null;
+    if (legend) {
+      const ff = ' font-family="Microsoft YaHei, PingFang SC, Hiragino Sans GB, Noto Sans SC, sans-serif"';
+      s += `<g class="page-legend">` +
+        `<text x="${r2(legend.x)}" y="${r2(legend.y + legend.titleMm * 0.85)}" font-size="${legend.titleMm}" font-weight="600"${ff} fill="#3f4a5a">${escAttr(legend.title)}</text>`;
+      legend.lines.forEach((line, i) => {
+        s += `<text x="${r2(legend.x)}" y="${r2(legend.y + legend.titleH + i * legend.lineMm + legend.fontMm * 0.85)}" font-size="${legend.fontMm}"${ff} fill="#5a6473">${escAttr(line)}</text>`;
+      });
+      s += `</g>`;
+    }
+
+    s += rulerSvg(m);
+    s += '</svg>';
+    return s;
+  }
+
+  function listPageSvg(lp) {
+    let s = `<svg viewBox="0 0 ${PAGE_W} ${PAGE_H}" preserveAspectRatio="xMidYMid meet" class="page-svg" xmlns="http://www.w3.org/2000/svg">`;
+    s += `<rect x="0" y="0" width="${PAGE_W}" height="${PAGE_H}" fill="#ffffff"/>`;
+    const ff = ' font-family="Microsoft YaHei, PingFang SC, Hiragino Sans GB, Noto Sans SC, sans-serif"';
+    for (const ln of lp.lines) {
+      s += `<text x="${r2(ln.x)}" y="${r2(ln.y)}" font-size="${ln.size}"` +
+        (ln.bold ? ' font-weight="600"' : '') + ff +
+        ` fill="${ln.color || '#3f4a5a'}">${escAttr(ln.text)}</text>`;
+    }
+    s += '</svg>';
+    return s;
+  }
+
+  function rulerSvg(m) {
+    const y = PAGE_H - m / 2;
+    let s = `<line x1="${m}" y1="${r2(y)}" x2="${m + 100}" y2="${r2(y)}" stroke="#333" stroke-width="0.25"/>`;
+    for (let i = 0; i <= 10; i++) {
+      const xx = m + i * 10;
+      const len = i % 5 === 0 ? 2.2 : 1.4;
+      s += `<line x1="${r2(xx)}" y1="${r2(y)}" x2="${r2(xx)}" y2="${r2(y + len)}" stroke="#333" stroke-width="0.2"/>`;
+    }
+    s += `<text x="${m}" y="${r2(y - 1)}" font-size="3" fill="#555">0</text>`;
+    s += `<text x="${m + 50}" y="${r2(y - 1)}" font-size="3" text-anchor="middle" fill="#555">50</text>`;
+    s += `<text x="${m + 100}" y="${r2(y - 1)}" font-size="3" text-anchor="end" fill="#555">100 mm</text>`;
+    s += `<text x="${PAGE_W - m}" y="${r2(y + 2.6)}" font-size="2.6" text-anchor="end" fill="#8a93a0">打印请选 100% 实际大小</text>`;
+    return s;
+  }
+
+  /* ---------------- 图片识别 ---------------- */
+  async function handleFiles(files) {
+    const list = Array.from(files || []).filter(f => f && f.type && f.type.startsWith('image/'));
+    if (!list.length || ocrBusy) return;
+    exitSvgMode();
+    ocrBusy = true;
+    const addGroup = currentAddGroup();
+    const mech = nextMechNo();
+    let no = 0;
+    const status = $('#ocrStatus');
+    status.hidden = false;
+    status.textContent = '准备识别…';
+
+    let found = 0, unparsed = 0, pieces = 0;
+    try {
+      for (const file of list) {
+        const res = await window.CardOcr.recognize(file, msg => { status.textContent = msg; });
+        for (const r of res.rows) {
+          found++;
+          if (!r.parts || !r.parts.length) {
+            // 没解析出来：仍加一行占位，附上缩略图和原文，方便用户对照补填
+            unparsed++;
+            state.parts.push({
+              id: idSeq++,
+              shape: 'rect',
+              wmm: null,
+              hmm: null,
+              qty: clamp(Math.round(r.qty || 1), 1, 500),
+              radius: 3,
+              thumb: r.thumb || null,
+              raw: r.raw || '',
+              group: addGroup,
+              mech, no: ++no,
+            });
+            continue;
+          }
+          for (const part of r.parts) {
+            state.parts.push({
+              id: idSeq++,
+              shape: 'rect',
+              wmm: toMm(part.w),
+              hmm: toMm(part.h),
+              qty: clamp(Math.round(part.qty || 1), 1, 500),
+              radius: 3,
+              thumb: r.thumb || null,
+              raw: r.raw || '',
+              group: addGroup,
+              mech, no: ++no,
+            });
+            pieces++;
+          }
+        }
+      }
+      renderTable();
+      renderPreview();
+      let msg = `识别完成：${found} 处标注 → ${pieces} 个尺寸`;
+      if (unparsed) msg += `，${unparsed} 处待补`;
+      status.textContent = msg;
+    } catch (err) {
+      status.textContent = '识别失败：' + (err && err.message ? err.message : err);
+    } finally {
+      ocrBusy = false;
+    }
+  }
+
+  /* ---------------- 事件绑定 ---------------- */
+  function bind() {
+    const dz = $('#dropzone');
+    dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+    dz.addEventListener('drop', e => {
+      e.preventDefault();
+      dz.classList.remove('drag');
+      handleFiles(e.dataTransfer.files);
+    });
+    $('#browseBtn').addEventListener('click', () => $('#fileInput').click());
+    $('#fileInput').addEventListener('change', e => {
+      handleFiles(e.target.files);
+      e.target.value = '';
+    });
+
+    $('#templateBtn').addEventListener('click', () => {
+      $('#manualText').value = TEMPLATE_TEXT;
+      $('#manualText').focus();
+    });
+
+    $('#parseTextBtn').addEventListener('click', () => {
+      const raw = $('#manualText').value;
+      if (/<svg[\s>]/i.test(raw)) {
+        const pages = window.CardSvgTemplate ? window.CardSvgTemplate.parse(raw) : null;
+        if (!pages || !pages.length) {
+          $('#ocrStatus').hidden = false;
+          $('#ocrStatus').textContent = '没认出 SVG，请检查代码是否完整。';
+          return;
+        }
+        const replaced = enterSvgMode(pages);
+        $('#manualText').value = '';
+        $('#ocrStatus').hidden = false;
+        $('#ocrStatus').textContent =
+          `已导入 SVG 模板 ${pages.length} 页${replaced ? '（已替换原有内容）' : ''}。`;
+        return;
+      }
+      // “零件 / 规格 / 数量 / 折痕细节”表格
+      const tableRows = window.CardParse.parseTable(raw, state.unit);
+      if (tableRows) {
+        if (state.svgPages.length) state.svgPages = [];
+        // 带颜色列：颜色不同自动分成不同的份
+        const colors = [];
+        for (const r of tableRows) {
+          const c = (r.color || '').trim();
+          if (c && !colors.includes(c)) colors.push(c);
+        }
+        const byColor = colors.length > 0;
+        // 没有颜色列的表格：每次解析都作为新的一份，不覆盖之前的内容
+        const target = byColor ? '' : newGroupName();
+        // 每一次粘贴的表格 = 一个机关，行号从 1 开始
+        const mech = nextMechNo();
+        let rowNo = 0;
+
+        for (const r of tableRows) {
+          const g = byColor ? ensureGroup((r.color || '').trim() || '未着色') : ensureGroup(target);
+          const wmm = toMm(r.w), hmm = toMm(r.h);
+          const folds = window.CardParse.parseFolds(r.foldText || '', wmm, hmm, state.unit);
+          const cutsSpec = window.CardParse.parseCuts(r.foldText || '', state.unit);
+          state.parts.push({
+            id: idSeq++, shape: 'rect', wmm, hmm,
+            qty: clamp(Math.round(r.qty || 1), 1, 500),
+            radius: 3, thumb: null, raw: r.raw,
+            name: r.name || '', foldText: r.foldText || '', folds, cutsSpec,
+            group: g,
+            mech, no: ++rowNo,
+          });
+        }
+        $('#manualText').value = '';
+        renderTable();
+        renderPreview();
+        $('#ocrStatus').hidden = false;
+        $('#ocrStatus').textContent = byColor
+          ? `已添加 ${tableRows.length} 行（机关 ${mech}，${colors.length} 份）`
+          : `已添加 ${tableRows.length} 行（机关 ${mech}）`;
+        return;
+      }
+      const rows = window.CardParse.parseLines(raw);
+      if (!rows.length) {
+        $('#ocrStatus').hidden = false;
+        $('#ocrStatus').textContent = '没有解析出尺寸（示例：5*21 x2）。';
+        return;
+      }
+      if (state.svgPages.length) state.svgPages = []; // 切回零件模式
+      const addGroup = currentAddGroup();
+      const mech = nextMechNo();
+      let rowNo = 0;
+      for (const r of rows) {
+        state.parts.push({
+          id: idSeq++,
+          shape: 'rect',
+          wmm: toMm(r.w),
+          hmm: toMm(r.h),
+          qty: clamp(Math.round(r.qty || 1), 1, 500),
+          radius: 3,
+          thumb: null,
+          raw: r.raw,
+          group: addGroup,
+          mech, no: ++rowNo,
+        });
+      }
+      $('#manualText').value = '';
+      renderTable();
+      renderPreview();
+      $('#ocrStatus').hidden = false;
+      $('#ocrStatus').textContent = `已添加 ${rows.length} 行（机关 ${mech}）`;
+    });
+
+    $('#addRowBtn').addEventListener('click', () => {
+      const last = state.parts[state.parts.length - 1];
+      const mech = last && last.mech ? last.mech : nextMechNo();
+      let no = 1;
+      for (const p of state.parts) if (p.mech === mech && p.no >= no) no = p.no + 1;
+      const mechName = (state.parts.find(p => p.mech === mech) || {}).mechName || '';
+      state.parts.push({
+        id: idSeq++, shape: 'rect',
+        wmm: toMm(5), hmm: toMm(5), qty: 1, radius: 3, thumb: null, raw: '',
+        group: currentAddGroup(),
+        mech, no, mechName,
+      });
+      renderTable();
+      scheduleRender();
+    });
+
+    $('#mergeBtn').addEventListener('click', () => {
+      const keep = [];
+      const byKey = new Map();
+      for (const p of state.parts) {
+        if (!(p.wmm > 0) || !(p.hmm > 0) || p.folds || p.foldText) { keep.push(p); continue; }
+        const key = `${p.mech || 0}|${p.group || ''}|${Math.round(p.wmm)}x${Math.round(p.hmm)}|${p.shape}`;
+        const hit = byKey.get(key);
+        if (hit) hit.qty = Math.min(500, (hit.qty || 0) + (p.qty || 0));
+        else { byKey.set(key, p); keep.push(p); }
+      }
+      const removed = state.parts.length - keep.length;
+      state.parts = keep;
+      pruneGroups();
+      renderTable();
+      renderPreview();
+      const status = $('#ocrStatus');
+      status.hidden = false;
+      status.textContent = removed
+        ? `已合并 ${removed} 行。`
+        : '没有可合并的行。';
+    });
+
+    $('#clearAllBtn').addEventListener('click', () => {
+      const total = state.parts.length;
+      if (!total && !state.svgPages.length && !state.groups.length) {
+        const status = $('#ocrStatus');
+        status.hidden = false;
+        status.textContent = '现在没有记录可清空。';
+        return;
+      }
+      const what = state.svgPages.length
+        ? `SVG 模板 ${state.svgPages.length} 页`
+        : `${total} 行零件（${state.groups.length} 份）`;
+      if (!window.confirm(`清空所有记录？将删除：${what}，不可撤销。`)) return;
+      clearAllRecords();
+    });
+
+    $('#mechBar').addEventListener('input', e => {
+      const input = e.target.closest('input[data-mech]');
+      if (!input) return;
+      const mech = Number(input.dataset.mech);
+      const name = input.value.trim();
+      for (const p of state.parts) if (p.mech === mech) p.mechName = name;
+      // 只改表里的标号，别重绘输入框（会丢焦点）
+      document.querySelectorAll('#partsBody tr').forEach(tr => {
+        const p = partById(Number(tr.dataset.id));
+        if (!p || p.mech !== mech) return;
+        const cell = tr.querySelector('.no-cell');
+        if (cell) {
+          cell.textContent = partLabel(p) || '–';
+          cell.title = `机关 ${p.mech} 的第 ${p.no} 个组件`;
+        }
+      });
+      scheduleRender();
+    });
+
+    $('#groupBar').addEventListener('click', e => {
+      const btn = e.target.closest('button[data-group]');
+      if (!btn) return;
+      const g = btn.dataset.group;
+      const n = state.parts.filter(p => p.group === g).length;
+      state.parts = state.parts.filter(p => p.group !== g);
+      state.groups = state.groups.filter(x => x !== g);
+      renderTable();
+      renderPreview();
+      const status = $('#ocrStatus');
+      status.hidden = false;
+      status.textContent = n
+        ? `已清空「${g}」。`
+        : `已移除「${g}」。`;
+    });
+
+    document.querySelectorAll('input[name="unit"]').forEach(radio => {
+      radio.addEventListener('change', () => {
+        if (!radio.checked) return;
+        state.unit = radio.value;
+        renderTable();
+        scheduleRender();
+      });
+    });
+
+    ['#marginInput', '#gapInput', '#rotateInput', '#labelInput', '#partNoInput', '#infoInput', '#listInput'].forEach(sel => {
+      $(sel).addEventListener('input', scheduleRender);
+      $(sel).addEventListener('change', scheduleRender);
+    });
+
+    $('#svgExitBtn').addEventListener('click', () => {
+      if (!exitSvgMode()) return;
+      $('#ocrStatus').hidden = false;
+      $('#ocrStatus').textContent = '已退出 SVG 模板模式。';
+    });
+
+    $('#pages').addEventListener('click', e => {
+      const card = e.target.closest('.page-card');
+      if (!card) return;
+      const node = card.querySelector('svg, .svg-frame img, img');
+      if (!node) return;
+      openLightbox(node, card.dataset.title, parseFloat(card.dataset.ar));
+    });
+    $('#lbClose').addEventListener('click', closeLightbox);
+    $('#lightbox').addEventListener('click', e => { if (e.target.id === 'lightbox') closeLightbox(); });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !$('#lightbox').hidden) closeLightbox();
+    });
+
+    $('#pdfBtn').addEventListener('click', async () => {
+      const status = $('#ocrStatus');
+      try {
+        if (state.svgPages.length) {
+          status.hidden = false;
+          status.textContent = '正在导出…';
+          await window.CardExport.exportSvgPdf(state.svgPages);
+          status.textContent = 'PDF 已生成。';
+          return;
+        }
+        if (!layoutCache) return;
+        window.CardExport.exportPdf(layoutCache.result, {
+          pageW: PAGE_W, pageH: PAGE_H,
+          margin: layoutCache.params.margin,
+          showLabels: layoutCache.params.showLabels,
+          showPartNo: layoutCache.params.showPartNo,
+          showInfo: layoutCache.params.showInfo,
+          showList: layoutCache.params.showList,
+          parts: state.parts,
+          unit: state.unit,
+        });
+      } catch (err) {
+        status.hidden = false;
+        status.textContent = '生成 PDF 失败：' + (err && err.message ? err.message : err);
+      }
+    });
+  }
+
+  /* ---------------- 初始化 ---------------- */
+  renderTable();
+  bind();
+  renderPreview();
+})();

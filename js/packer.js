@@ -98,7 +98,7 @@
         (fitW <= usableW + EPS && fitH <= usableH + EPS) ||
         (rot && fitH <= usableW + EPS && fitW <= usableH + EPS);
       if (!fits) { oversized.push(it); continue; }
-      queue.push({ ref: it.ref, w: it.w, h: it.h, rot });
+      queue.push({ ref: it.ref, instanceIndex: it.instanceIndex, w: it.w, h: it.h, rot });
     }
 
     queue.sort((a, b) => {
@@ -127,6 +127,7 @@
           packer.commit({ x: best.x, y: best.y, w: best.fitW, h: best.fitH });
           placed.push({
             ref: it.ref,
+            instanceIndex: it.instanceIndex,
             x: best.x + margin,
             y: best.y + margin,
             w: best.ow,

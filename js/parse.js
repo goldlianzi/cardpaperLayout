@@ -124,6 +124,62 @@
     return unit === 'mm' ? value : value * 10;
   }
 
+  /* ================= 表格“规格”列 ================= */
+
+  const SPEC_UNIT = '(cm|mm|厘米|毫米|公分)';
+
+  /** 去掉规格里的括注，如“矩形 14.85×21cm（A4 半幅）”“1.5×8cm【长度推定】”。 */
+  function stripSpecNotes(s) {
+    return String(s || '').replace(/[（(【\[][^）)】\]]*[）)】\]]/g, ' ');
+  }
+
+  /**
+   * 解析表格“规格”单元格，返回 { shape, wmm, hmm, w, h }（w/h 为当前单位下的数值）。
+   * 支持：
+   * - 矩形 21×29.7cm / 21×29.7cm / 6×7 / 5*21 X2
+   * - 圆形 Ø14cm / 圆形 直径 14cm / 圆形 半径 7cm / Ø14cm
+   * 没有写单位时按清单当前单位解释。
+   */
+  function parseSpecText(raw, unit) {
+    let text = stripSpecNotes(normalize(raw)).trim();
+    if (!text) return null;
+
+    let shape = 'rect';
+    if (/圆角/.test(text)) shape = 'rounded';
+    else if (/圆|直径|半径|[ØøΦφ∅⌀]/.test(text)) shape = 'circle';
+
+    const convert = (v, u) => lenToMm(v, unit, u);
+    const toCtx = mm => (unit === 'mm' ? mm : mm / 10);
+
+    if (shape === 'circle') {
+      let m = text.match(new RegExp('半径\\s*(?:为|是)?\\s*([\\d.]+)\\s*' + SPEC_UNIT + '?')) ||
+        text.match(new RegExp('(?:^|[\\s（(])R\\s*([\\d.]+)\\s*' + SPEC_UNIT + '?', 'i'));
+      let dmm = 0;
+      if (m) dmm = 2 * convert(parseFloat(m[1]), m[2]);
+      if (!(dmm > 0)) {
+        m = text.match(new RegExp('(?:直径|[ØøΦφ∅⌀])\\s*([\\d.]+)\\s*' + SPEC_UNIT + '?')) ||
+          text.match(new RegExp('([\\d.]+)\\s*' + SPEC_UNIT + '?'));
+        if (m) dmm = convert(parseFloat(m[1]), m[2]);
+      }
+      if (!(dmm > 0)) return null;
+      return { shape: 'circle', wmm: dmm, hmm: dmm, w: toCtx(dmm), h: toCtx(dmm) };
+    }
+
+    const sizeRe = new RegExp(
+      '([\\d.]+)\\s*' + SPEC_UNIT + '?\\s*[×xX*✕✖]\\s*([\\d.]+)\\s*' + SPEC_UNIT + '?' +
+      '(?:\\s*[×xX*✕✖]\\s*(\\d{1,3}))?'
+    );
+    const m = text.match(sizeRe);
+    if (!m) return null;
+    const fallbackU = m[2] || m[4] || '';
+    const wmm = convert(parseFloat(m[1]), m[2] || fallbackU);
+    const hmm = convert(parseFloat(m[3]), m[4] || fallbackU);
+    if (!(wmm > 0) || !(hmm > 0)) return null;
+    const out = { shape, wmm, hmm, w: toCtx(wmm), h: toCtx(hmm) };
+    if (m[5]) out.qty = parseInt(m[5], 10);
+    return out;
+  }
+
   /**
    * 解析折痕说明，返回按零件本地坐标（mm，左上角原点）的折线位置：
    * { vert: [x...], horiz: [y...], diag: bool }；无折痕返回 null。
@@ -131,6 +187,8 @@
    * - “3 条竖折痕，每段 5.5 cm”（也认“间隔/每隔”，顺序可换）
    * - “4 条横折痕”没写每段时按等分
    * - “左留 1 cm 竖折痕”“右留 2cm”“上留 1cm”“底留 1cm”/“下留”
+   * - “竖折痕：居中”“横折痕：居中”
+   * - “竖折痕：距左 1cm、距左 6cm”（也认距右/距顶/距底）
    * - “对角线折痕”
    */
   function parseFolds(raw, wmm, hmm, unit) {
@@ -187,6 +245,34 @@
       else if (side === '右') add('v', wmm - v);
       else if (side === '上' || side === '顶') add('h', v);
       else add('h', hmm - v);
+    }
+
+    // 新格式：竖折痕：居中 / 竖折痕：距左 1cm、距左 6cm / 横折痕：距顶 3cm
+    const foldClauses = text.split(/[；;。\n]+/);
+    for (const cl of foldClauses) {
+      if (!/折痕/.test(cl)) continue;
+      let dir = null;
+      if (/竖|纵/.test(cl)) dir = 'v';
+      else if (/横|水平/.test(cl)) dir = 'h';
+      if (!dir) continue;
+      const total = dir === 'v' ? wmm : hmm;
+      if (/居中/.test(cl) && total > 0) add(dir, total / 2);
+      const addAll = (re, mapper) => {
+        re.lastIndex = 0;
+        let mm;
+        while ((mm = re.exec(cl)) !== null) {
+          const v = lenToMm(parseFloat(mm[1]), unit, mm[2]);
+          const p = mapper(v);
+          if (p != null) add(dir, p);
+        }
+      };
+      if (dir === 'v') {
+        addAll(/距左\s*(?:为|是)?\s*([\d.]+)\s*(cm|mm|厘米|毫米|公分)?/g, v => v);
+        addAll(/距右\s*(?:为|是)?\s*([\d.]+)\s*(cm|mm|厘米|毫米|公分)?/g, v => wmm - v);
+      } else {
+        addAll(/(?:距顶|距上)\s*(?:为|是)?\s*([\d.]+)\s*(cm|mm|厘米|毫米|公分)?/g, v => v);
+        addAll(/(?:距底|距下)\s*(?:为|是)?\s*([\d.]+)\s*(cm|mm|厘米|毫米|公分)?/g, v => hmm - v);
+      }
     }
 
     if (/对角线/.test(text)) folds.diag = true;
@@ -404,6 +490,138 @@
     return out;
   }
 
+  /* ================= 定位点 / 定位线 / 同心圆 / 圆孔 ================= */
+
+  /**
+   * 解析“折痕细节”里的定位与圆形特征（坐标按零件本地 mm，左上角原点）：
+   * - 定位点：竖中线上，距顶 7.5cm、10.5cm   / 定位点：距左 4cm、距顶 7.5cm
+   * - 定位线：竖直线，距左 6cm，贯穿高度     / 定位线：水平线，距顶 3cm
+   * - 同心圆：直径 5cm、直径 10cm，居中      （只画圆线）
+   * - 圆孔：直径 2cm，居中                   （挖空）
+   * - 画出圆的4等份 / 十字线                  （画横竖两条居中实线）
+   * 返回 { points:[{x,y}], lines:[{dir,pos}], rings:[{x,y,d}], roundHoles:[{x,y,d}] } 或 null。
+   */
+  function parseDecor(raw, W, H, unit) {
+    const text = normalize(raw);
+    if (!text.trim() || !(W > 0) || !(H > 0)) return null;
+    const out = { points: [], lines: [], rings: [], roundHoles: [] };
+    const cx0 = W / 2, cy0 = H / 2;
+    const U = '(cm|mm|厘米|毫米|公分)';
+    const UO = U + '?';
+    const NUM = '([\\d.]+)\\s*' + UO;
+    const reLen = keys => new RegExp('(?:' + keys + ')\\s*(?:为|是)?\\s*' + NUM);
+    const RE_LEFT = reLen('距左'), RE_RIGHT = reLen('距右');
+    const RE_TOP = reLen('距顶|距上'), RE_BOTTOM = reLen('距底|距下');
+    const first = (cl, re) => {
+      re.lastIndex = 0;
+      const m = re.exec(cl);
+      return m ? lenToMm(parseFloat(m[1]), unit, m[2]) : null;
+    };
+    const parseLenList = str => {
+      const vals = [];
+      const re = /([\d.]+)\s*(cm|mm|厘米|毫米|公分)?/g;
+      let m, lastU = '';
+      while ((m = re.exec(str)) !== null) {
+        const v = lenToMm(parseFloat(m[1]), unit, m[2] || lastU);
+        if (v > 0) vals.push(r1(v));
+        if (m[2]) lastU = m[2];
+      }
+      return vals;
+    };
+    const diameterList = cl => {
+      const ds = [];
+      let m;
+      const dRe = new RegExp('(?:直径|[ØøΦφ∅⌀])\\s*' + NUM, 'g');
+      while ((m = dRe.exec(cl)) !== null) {
+        const d = lenToMm(parseFloat(m[1]), unit, m[2]);
+        if (d > 0) ds.push(r1(d));
+      }
+      const rRe = new RegExp('半径\\s*(?:为|是)?\\s*' + NUM, 'g');
+      while ((m = rRe.exec(cl)) !== null) {
+        const d = 2 * lenToMm(parseFloat(m[1]), unit, m[2]);
+        if (d > 0) ds.push(r1(d));
+      }
+      return ds;
+    };
+    const centerOf = cl => {
+      let x = cx0, y = cy0;
+      const l = first(cl, RE_LEFT);
+      if (l != null) x = l;
+      else { const r = first(cl, RE_RIGHT); if (r != null) x = W - r; }
+      const t = first(cl, RE_TOP);
+      if (t != null) y = t;
+      else { const b = first(cl, RE_BOTTOM); if (b != null) y = H - b; }
+      return { x: r1(x), y: r1(y) };
+    };
+
+    const clauses = text.split(/[；;。\n]+/).map(s => s.trim()).filter(Boolean);
+    for (const cl of clauses) {
+      if (/同心圆/.test(cl)) {
+        const ds = diameterList(cl);
+        if (!ds.length) continue;
+        const c = centerOf(cl);
+        for (const d of ds) out.rings.push({ x: c.x, y: c.y, d });
+        continue;
+      }
+      if (/圆孔/.test(cl)) {
+        const ds = diameterList(cl);
+        if (!ds.length) continue;
+        const c = centerOf(cl);
+        for (const d of ds) out.roundHoles.push({ x: c.x, y: c.y, d });
+        continue;
+      }
+      if (/(?:4|四)\s*等份|(?:4|四)\s*等分|十字(?:中心线|定位线|线)/.test(cl)) {
+        out.lines.push({ dir: 'v', pos: r1(cx0) });
+        out.lines.push({ dir: 'h', pos: r1(cy0) });
+        continue;
+      }
+      if (/定位(?:点|标记)/.test(cl)) {
+        let x = null;
+        if (/竖?中线/.test(cl)) x = cx0;
+        else {
+          const l = first(cl, RE_LEFT);
+          if (l != null) x = l;
+          else { const r = first(cl, RE_RIGHT); if (r != null) x = W - r; }
+        }
+        if (x == null) continue;
+        const tm = cl.match(new RegExp('(?:距顶|距上)\\s*(?:为|是)?\\s*(' + NUM + '(?:\\s*[、,，]\\s*' + NUM + ')*)'));
+        if (tm) {
+          parseLenList(tm[1]).forEach(v => out.points.push({ x: r1(x), y: r1(v) }));
+        } else {
+          const bm = cl.match(new RegExp('(?:距底|距下)\\s*(?:为|是)?\\s*(' + NUM + '(?:\\s*[、,，]\\s*' + NUM + ')*)'));
+          if (bm) parseLenList(bm[1]).forEach(v => out.points.push({ x: r1(x), y: r1(H - v) }));
+        }
+        continue;
+      }
+      if (/定位(?:线|竖线|横线|竖直线|水平线)/.test(cl)) {
+        let dir = null;
+        if (/竖|垂直|纵向/.test(cl)) dir = 'v';
+        else if (/横|水平/.test(cl)) dir = 'h';
+        const l = first(cl, RE_LEFT), r = first(cl, RE_RIGHT);
+        const t = first(cl, RE_TOP), b = first(cl, RE_BOTTOM);
+        if (dir === 'v' || (!dir && (l != null || r != null))) {
+          const pos = l != null ? l : (r != null ? W - r : null);
+          if (pos != null) out.lines.push({ dir: 'v', pos: r1(pos) });
+        } else if (dir === 'h' || (!dir && (t != null || b != null))) {
+          const pos = t != null ? t : (b != null ? H - b : null);
+          if (pos != null) out.lines.push({ dir: 'h', pos: r1(pos) });
+        }
+      }
+    }
+    return (out.points.length || out.lines.length || out.rings.length || out.roundHoles.length) ? out : null;
+  }
+
+  /** 定位/圆形特征的短摘要，如 “环2·孔1·线1·点2”。 */
+  function decorBrief(d) {
+    if (!d) return '';
+    const bits = [];
+    if (d.rings && d.rings.length) bits.push('环' + d.rings.length);
+    if (d.roundHoles && d.roundHoles.length) bits.push('孔' + d.roundHoles.length);
+    if (d.lines && d.lines.length) bits.push('线' + d.lines.length);
+    if (d.points && d.points.length) bits.push('点' + d.points.length);
+    return bits.join('·');
+  }
+
   /** 镂空/切口的短摘要，如 “镂6·卡6” 或 “切6”。 */
   function cutBrief(cuts, W, H) {
     if (!cuts) return '';
@@ -426,11 +644,15 @@
   function parseTable(text, unit) {
     const lines = normalize(text).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     if (!lines.length) return null;
-    const headIdx = lines.findIndex(l =>
-      /零件|名称|品名/.test(l) && /规格|尺寸/.test(l) && /数量|个数|份数/.test(l));
+    const headCells = l => l.split(/\t+|\s{2,}/).map(s => s.trim()).filter(Boolean);
+    const isHeadLine = l => {
+      if (!/规格|尺寸/.test(l) || !/数量|个数|份数/.test(l)) return false;
+      return headCells(l).some(c => /^(零件|名称|品名|件)$/.test(c));
+    };
+    const headIdx = lines.findIndex(isHeadLine);
     const candidates = headIdx >= 0 ? lines.slice(headIdx + 1) : lines;
     const looksLikeTable = headIdx >= 0 ||
-      candidates.some(l => /折痕|对折|对角线|(?:左|右|上|顶|底|下)\s*留\s*[\d.]/.test(l));
+      candidates.some(l => /折痕|对折|对角线|定位|同心圆|圆孔|(?:左|右|上|顶|底|下)\s*留\s*[\d.]/.test(l));
     if (!looksLikeTable) return null;
 
     let cols = null;
@@ -446,7 +668,6 @@
       };
     }
 
-    const specCellRe = new RegExp('\\d+(?:\\.\\d+)?\\s*' + SEP + '\\s*\\d+(?:\\.\\d+)?');
     const rows = [];
     for (const line of candidates) {
       if (!/\d/.test(line)) continue;
@@ -462,14 +683,16 @@
         // 列没对齐时这里可能是规格/折痕，含数字或太长的不当作颜色
         if (colorTxt && !/[\d×xX*]/.test(colorTxt) && colorTxt.length <= 8) color = colorTxt;
         const specTxt = get('spec');
-        if (specTxt && specCellRe.test(specTxt)) { spec = parseSizeText(specTxt); specIdx = cols.spec; }
+        spec = parseSpecText(specTxt, unit);
+        if (spec) specIdx = cols.spec;
         const qm = get('qty').match(/^(\d{1,3})/);
         if (qm) qty = parseInt(qm[1], 10);
         foldText = get('fold');
       }
-      if (!spec) {
+      if (!spec && (!cols || cols.spec < 0)) {
         for (let i = 0; i < cells.length; i++) {
-          if (specCellRe.test(cells[i])) { spec = parseSizeText(cells[i]); specIdx = i; break; }
+          const sp = parseSpecText(cells[i], unit);
+          if (sp) { spec = sp; specIdx = i; break; }
         }
       }
       if (!spec) continue;
@@ -486,7 +709,10 @@
       }
       color = color.replace(/^[—\-–\s]+$/, '').trim();
       if (!(qty > 0)) qty = 1;
-      rows.push({ w: spec.w, h: spec.h, qty, name, color, foldText, raw: line });
+      rows.push({
+        w: spec.w, h: spec.h, wmm: spec.wmm, hmm: spec.hmm, shape: spec.shape || 'rect',
+        qty, name, color, foldText, raw: line,
+      });
     }
     return rows.length ? rows : null;
   }
@@ -506,5 +732,5 @@
     return cells;
   }
 
-  global.CardParse = { parseSizeText, parseLines, parseLabelText, normalize, cnNumber, parseTable, parseFolds, parseCuts, buildCuts, cutBrief };
+  global.CardParse = { parseSizeText, parseSpecText, parseLines, parseLabelText, normalize, cnNumber, parseTable, parseFolds, parseCuts, buildCuts, cutBrief, parseDecor, decorBrief };
 })(window);

@@ -5,105 +5,194 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
 <title>卡纸 A4 排版助手</title>
-<link rel="stylesheet" href="styles.css?v=27">
+<link rel="stylesheet" href="styles.css?v=55">
 <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
 <script>window.jspdf || document.write('<script src="https://unpkg.com/jspdf@2.5.2/dist/jspdf.umd.min.js"><\/script>');</script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <script>window.Tesseract || document.write('<script src="https://unpkg.com/tesseract.js@5/dist/tesseract.min.js"><\/script>');</script>
-<script src="js/parse.js?v=27" defer></script>
-<script src="js/svg-template.js?v=27" defer></script>
-<script src="js/packer.js?v=27" defer></script>
-<script src="js/ocr.js?v=27" defer></script>
-<script src="js/export-pdf.js?v=27" defer></script>
-<script src="js/app.js?v=27" defer></script>
+<script src="js/parse.js?v=55" defer></script>
+<script src="js/svg-template.js?v=55" defer></script>
+<script src="js/geometry.js?v=55" defer></script>
+<script src="js/packer.js?v=55" defer></script>
+<script src="js/ocr.js?v=55" defer></script>
+<script src="js/export-pdf.js?v=55" defer></script>
+<script src="js/editor.js?v=55" defer></script>
+<script src="js/app.js?v=55" defer></script>
 </head>
 <body>
 <header class="app-header">
-  <h1>卡纸 A4 排版助手</h1>
-  <p>上传手工教程里的尺寸清单图，核对后自动排到 A4 上，下载 1:1 PDF 打印裁剪。</p>
+  <div class="brand-block">
+    <h1>卡纸 A4 排版助手</h1>
+    <p>画零件、加折痕和开孔，自动排到 A4，下载 1:1 PDF。</p>
+  </div>
+  <div class="header-actions">
+    <button type="button" id="importBtn" class="btn small">导入清单</button>
+    <button type="button" id="openProjectBtn" class="btn small">打开项目</button>
+    <button type="button" id="saveProjectBtn" class="btn small">保存项目</button>
+    <span class="header-separator"></span>
+    <button type="button" id="undoBtn" class="btn small" title="撤销上一步编辑（Ctrl+Z）" aria-keyshortcuts="Control+Z Meta+Z" disabled>撤销</button>
+    <button type="button" id="redoBtn" class="btn small" title="重做刚才撤销的编辑（Ctrl+Shift+Z 或 Ctrl+Y）" aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y" disabled>重做</button>
+    <button type="button" id="pdfBtn" class="btn primary header-pdf" disabled>下载 A4 PDF（1:1）</button>
+  </div>
 </header>
 
-<main class="layout">
-  <section class="panel">
-    <div class="card">
-      <h2><span class="step">1</span>输入尺寸清单</h2>
-      <div id="dropzone" class="dropzone">
-        <input type="file" id="fileInput" accept="image/*" multiple hidden>
-        <p class="dz-main">把图片拖到这里，或 <button type="button" id="browseBtn" class="btn small">选择图片</button></p>
-        <p class="hint">识别结果请核对，不准的直接在表格里改。</p>
-      </div>
-      <div id="ocrStatus" class="status" hidden></div>
+<nav class="view-tabs" aria-label="工作视图">
+  <button type="button" class="view-tab active" data-view="editor">编辑零件</button>
+  <button type="button" class="view-tab" data-view="list">核对清单 <span id="partCount" class="muted"></span></button>
+  <button type="button" class="view-tab" data-view="layout">A4 排版</button>
+  <span id="saveStatus" class="save-status" aria-live="polite"></span>
+</nav>
 
-      <details class="manual" open>
-        <summary>也可以直接粘贴文字清单、带折痕/镂空/切口的表格或 SVG 代码</summary>
-        <textarea id="manualText" rows="4" placeholder="每行一个尺寸，例如：&#10;5*21 x2&#10;14*14&#10;&#10;或表格（Tab 分列）：零件　颜色　规格　数量　折痕细节&#10;或完整的 &lt;svg …&gt;…&lt;/svg&gt; 模板代码"></textarea>
-        <div class="btn-row">
-          <button type="button" id="parseTextBtn" class="btn">解析文字</button>
-          <button type="button" id="templateBtn" class="btn small">填入示例</button>
+<main class="workspace">
+  <section id="editorView" class="workspace-view active">
+    <div class="editor-shell">
+      <aside class="editor-sidebar">
+        <details class="editor-panel" open>
+          <summary>零件 <span id="editorPartCount" class="muted"></span></summary>
+          <div class="editor-panel-body">
+            <div class="new-shape-row">
+              <button type="button" class="btn small" data-new-shape="rect">＋ 矩形</button>
+              <button type="button" class="btn small" data-new-shape="circle">＋ 圆形</button>
+              <button type="button" class="btn small" data-new-shape="rounded">＋ 圆角</button>
+            </div>
+            <div id="editorPartList" class="editor-part-list"></div>
+            <div id="editorInspector" class="editor-inspector"></div>
+          </div>
+        </details>
+      </aside>
+
+      <section class="editor-center">
+        <div class="editor-tools" aria-label="绘图工具">
+          <button type="button" class="editor-tool active" data-tool="select">选择</button>
+          <span class="editor-tool-sep" aria-hidden="true"></span>
+          <div class="editor-tool-group" data-tool-family="circle">
+            <button type="button" class="editor-tool" data-tool="roundHole" data-tool-group="circle">圆形</button>
+            <div class="editor-tool-options" role="group" aria-label="圆形选项">
+              <label class="editor-tool-toggle" title="勾选为白色挖空；取消只画圆线"><input type="checkbox" data-tool-hollow="circle" checked>镂空</label>
+            </div>
+          </div>
+          <div class="editor-tool-group" data-tool-family="rect">
+            <button type="button" class="editor-tool" data-tool="rectHole" data-tool-group="rect">矩形</button>
+            <div class="editor-tool-options" role="group" aria-label="矩形选项">
+              <label class="editor-tool-toggle" title="勾选为白色挖空；取消只画矩形线框"><input type="checkbox" data-tool-hollow="rect" checked>镂空</label>
+            </div>
+          </div>
+          <span class="editor-tool-sep" aria-hidden="true"></span>
+          <div class="editor-tool-group" data-tool-family="line">
+            <button type="button" class="editor-tool" data-tool="fold" data-tool-group="line">直线</button>
+            <div class="editor-tool-options" role="group" aria-label="直线样式">
+              <button type="button" class="editor-tool-option active" data-tool-choice="fold" data-family="line" title="折痕（虚线）"><i class="tool-glyph line-dash"></i>折痕</button>
+              <button type="button" class="editor-tool-option" data-tool-choice="line" data-family="line" title="定位线（实线）"><i class="tool-glyph line-solid"></i>定位线</button>
+            </div>
+          </div>
+          <button type="button" class="editor-tool" data-tool="curve" title="先后点两个端点绘制曲线，完成后可改曲度">曲线</button>
+          <span class="editor-tool-sep" aria-hidden="true"></span>
+          <button type="button" class="editor-tool" data-tool="point">定位点</button>
+          <div class="editor-tool-group" data-tool-family="slot">
+            <button type="button" class="editor-tool" data-tool="slot" data-tool-group="slot">卡口</button>
+            <div class="editor-tool-options" role="group" aria-label="切口类型">
+              <button type="button" class="editor-tool-option active" data-tool-choice="slot" data-family="slot" data-slot-kind="卡" title="卡口（带口宽）">卡口</button>
+              <button type="button" class="editor-tool-option" data-tool-choice="slot" data-family="slot" data-slot-kind="切" title="切缝（细线）">切缝</button>
+            </div>
+          </div>
         </div>
-      </details>
-
-      <div class="unit-row">
-        <span>单位：</span>
-        <label class="radio"><input type="radio" name="unit" value="cm" checked>厘米</label>
-        <label class="radio"><input type="radio" name="unit" value="mm">毫米</label>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2><span class="step">2</span>核对零件 <span id="partCount" class="muted"></span></h2>
-      <div class="table-wrap">
-        <table id="partsTable">
-          <thead>
-            <tr>
-              <th>标号</th><th>来源</th><th>形状</th><th>宽</th><th>高</th><th>数量</th><th>份</th><th title="折痕、镂空、切口都写在‘折痕细节’里">折痕/开孔</th><th>圆角</th><th></th>
-            </tr>
-          </thead>
-          <tbody id="partsBody"></tbody>
-        </table>
-      </div>
-      <div id="mechBar" class="mech-bar" hidden></div>
-      <div id="groupBar" class="group-bar" hidden></div>
-      <div class="btn-row">
-        <button id="addRowBtn" class="btn small">＋ 添加一行</button>
-        <button id="mergeBtn" class="btn small" title="同一个机关、同一份里宽高相同的行合并成一行，数量累加，合并后请核对">合并相同尺寸</button>
-        <button id="clearAllBtn" class="btn small danger push" title="清空所有零件、份和 SVG 模板">清空全部</button>
-      </div>
-      <p class="hint" id="tableHint"></p>
-    </div>
-
-    <div class="card">
-      <h2><span class="step">3</span>排版参数</h2>
-      <div class="params">
-        <label>页边距（mm）<input type="number" id="marginInput" value="10" min="4" max="30" step="1"></label>
-        <label>零件间距（mm）<input type="number" id="gapInput" value="4" min="0" max="20" step="1"></label>
-        <label class="check"><input type="checkbox" id="rotateInput" checked> 允许旋转 90° 省纸</label>
-        <label class="check"><input type="checkbox" id="labelInput" checked> 在零件外侧标注尺寸（打印后随废料裁掉）</label>
-        <label class="check"><input type="checkbox" id="partNoInput" checked> 在零件外侧标标号（机关名-序号，和尺寸同排）</label>
-        <label class="check"><input type="checkbox" id="infoInput" checked> 在页面空白处列出本页零件（名称 / 数量 / 折痕）</label>
-        <label class="check"><input type="checkbox" id="listInput" checked> 末尾附零件清单页（按机关分组，含全部零件）</label>
-      </div>
-      <button id="pdfBtn" class="btn primary" disabled>下载 A4 PDF（1:1）</button>
-      <button id="svgExitBtn" class="btn small" hidden>退出 SVG 模板</button>
-      <p class="hint">按钮不可用？联网刷新后重试。</p>
+        <div id="editorFeatureBar" class="editor-feature-bar" aria-label="已选内部元素尺寸和设置" hidden></div>
+        <div id="editorCanvasWrap" class="editor-canvas-wrap">
+          <svg id="editorCanvas" class="editor-canvas" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="零件编辑画布"></svg>
+        </div>
+        <div class="editor-statusbar">
+          <span id="editorToolStatus">选择工具：点击外框或内部元素</span>
+          <span class="editor-view-controls">
+            <label class="check"><input type="checkbox" id="snapInput" checked>吸附 1 mm</label>
+            <button type="button" id="previewLayoutBtn" class="btn small">预览 A4 排版</button>
+          </span>
+        </div>
+      </section>
     </div>
   </section>
 
-  <section class="preview-col">
-    <div class="card">
-      <h2><span class="step">4</span>预览与导出</h2>
+  <section id="listView" class="workspace-view">
+    <div class="list-column">
+      <div class="card" id="importCard">
+        <h2>导入尺寸清单</h2>
+        <div id="dropzone" class="dropzone">
+          <input type="file" id="fileInput" accept="image/*" multiple hidden>
+          <p class="dz-main">把图片拖到这里，或 <button type="button" id="browseBtn" class="btn small">选择图片</button></p>
+          <p class="hint">识别结果请核对，不准的可以在表格或画布里改。</p>
+        </div>
+        <div id="ocrStatus" class="status" hidden></div>
+
+        <details class="manual">
+          <summary>粘贴文字清单、带折痕/镂空/切口的表格或 SVG 代码</summary>
+          <textarea id="manualText" rows="4" placeholder="每行一个尺寸，例如：&#10;5*21 x2&#10;14*14&#10;&#10;或表格（Tab 分列）：零件　颜色　规格　数量　折痕细节&#10;或完整的 &lt;svg …&gt;…&lt;/svg&gt; 模板代码"></textarea>
+          <div class="btn-row">
+            <button type="button" id="parseTextBtn" class="btn">解析文字</button>
+            <button type="button" id="templateBtn" class="btn small">填入示例</button>
+          </div>
+        </details>
+
+        <div class="unit-row">
+          <span>单位：</span>
+          <label class="radio"><input type="radio" name="unit" value="cm" checked>厘米</label>
+          <label class="radio"><input type="radio" name="unit" value="mm">毫米</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>核对零件</h2>
+        <div class="table-wrap">
+          <table id="partsTable">
+            <thead>
+              <tr>
+                <th>标号</th><th>来源</th><th>零件名</th><th>形状</th><th>宽</th><th>高</th><th>数量</th><th>份</th><th>圆角</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="partsBody"></tbody>
+          </table>
+        </div>
+        <div id="mechBar" class="mech-bar" hidden></div>
+        <div id="groupBar" class="group-bar" hidden></div>
+        <div class="btn-row">
+          <button id="addRowBtn" class="btn small">＋ 添加一行</button>
+          <button id="mergeBtn" class="btn small" title="同一个机关、同一份里宽高相同的行合并成一行，数量累加，合并后请核对">合并相同尺寸</button>
+          <button id="clearAllBtn" class="btn small danger push" title="清空所有零件、份和 SVG 模板">清空全部</button>
+        </div>
+        <p class="hint" id="tableHint"></p>
+      </div>
+
+      <div class="card">
+        <h2>排版参数</h2>
+        <div class="params params-wide">
+          <label>页边距（mm）<input type="number" id="marginInput" value="10" min="4" max="30" step="1"></label>
+          <label>零件间距（mm）<input type="number" id="gapInput" value="4" min="0" max="20" step="1"></label>
+          <label class="check"><input type="checkbox" id="rotateInput" checked> 允许旋转 90° 省纸</label>
+          <label class="check"><input type="checkbox" id="labelInput" checked> 在零件外侧标注尺寸（打印后随废料裁掉）</label>
+          <label class="check"><input type="checkbox" id="partNoInput" checked> 在零件外侧标标号（机关名-序号，和尺寸同排）</label>
+          <label class="check"><input type="checkbox" id="infoInput" checked> 在页面空白处列出本页零件（名称 / 数量 / 折痕）</label>
+          <label class="check"><input type="checkbox" id="listInput" checked> 末尾附零件清单页（按机关分组，含全部零件）</label>
+        </div>
+        <button id="svgExitBtn" class="btn small" hidden>退出 SVG 模板</button>
+        <p class="hint">PDF 按钮不可用？联网刷新后重试。</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="layoutView" class="workspace-view">
+    <div class="card layout-card">
+      <h2>A4 自动排版</h2>
       <div id="stats" class="stats"></div>
       <div id="warnings" class="warnings"></div>
       <div id="pages" class="pages">
         <p class="empty">先添加零件，这里会显示排版预览。</p>
       </div>
       <div class="print-note">
-        <b>打印：</b>选 <b>“实际大小 / 100%”</b>，先用页底的 10cm 校准尺量一下。
+        <b>打印：</b>选 <b>“实际大小 / 100%”</b>，先用页底的 10cm 校准尺量一下。点击页面里的零件可返回画布编辑。
       </div>
     </div>
   </section>
 </main>
 
+<input type="file" id="projectInput" accept=".json,.cardpaper.json,application/json" hidden>
 <div id="lightbox" class="lightbox" hidden>
   <button type="button" id="lbClose" class="lb-close" title="关闭（Esc）">✕</button>
   <div class="lb-title" id="lbTitle"></div>

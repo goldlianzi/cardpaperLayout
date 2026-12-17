@@ -9,28 +9,21 @@
     return String(Math.round(v * 10) / 10);
   }
 
+  /** 零件尺寸文字：圆形显示“Ø直径（R半径）”，其余显示“宽×高”。 */
+  function dimLabel(p, unit, withUnit) {
+    const u = withUnit ? unit : '';
+    if (p.shape === 'circle') {
+      return 'Ø' + fmtInUnit(p.wmm, unit) + u + '（R' + fmtInUnit(p.wmm / 2, unit) + u + '）';
+    }
+    return fmtInUnit(p.wmm, unit) + '×' + fmtInUnit(p.hmm, unit) + u;
+  }
+
   /* ---------------- 空白处零件清单 ---------------- */
   const LEGEND_FONT = '"Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", sans-serif';
 
-  function foldBrief(p) {
-    const f = p && p.folds;
-    if (!f) return '';
-    const bits = [];
-    if (f.vert.length) bits.push('竖' + f.vert.length);
-    if (f.horiz.length) bits.push('横' + f.horiz.length);
-    if (f.diag) bits.push('对角');
-    return bits.join('·');
-  }
-
-  /** 镂空/切口摘要，如 “镂6·切6”。 */
-  function cutBrief(p) {
-    if (!p || !p.cutsSpec || !window.CardParse) return '';
-    return window.CardParse.cutBrief(p.cutsSpec, p.wmm, p.hmm);
-  }
-
-  /** 折痕 + 开孔摘要。 */
+  /** 折痕 + 开孔 + 定位元素摘要，与画布和清单共用同一份 features。 */
   function cutFoldBrief(p) {
-    return [foldBrief(p), cutBrief(p)].filter(Boolean).join('·');
+    return global.CardGeometry ? global.CardGeometry.brief(p) : '';
   }
 
   /** 标号：机关名（没名字用机关号）-行号。 */
@@ -38,6 +31,13 @@
     if (!p || !(p.mech > 0) || !(p.no > 0)) return '';
     const nm = String(p.mechName || '').trim();
     return (nm || p.mech) + '-' + p.no;
+  }
+  /** 零件外侧标注：标号后面带上零件名。 */
+  function partOutsideLabel(p) {
+    const label = partLabel(p);
+    const name = String(p && p.name || '').trim();
+    if (!label) return name;
+    return name ? label + ' ' + name : label;
   }
 
   /**
@@ -75,7 +75,7 @@
       (a.p.wmm - b.p.wmm) || (a.p.hmm - b.p.hmm));
 
     const unit = opts.unit === 'mm' ? 'mm' : 'cm';
-    const dimOf = p => fmtInUnit(p.wmm, unit) + '×' + fmtInUnit(p.hmm, unit) + unit;
+    const dimOf = p => dimLabel(p, unit, true);
 
     // 用 canvas 量文字宽度，按矩形宽度截断，避免压到零件上
     const cv = document.createElement('canvas');
@@ -202,10 +202,10 @@
       y += lineH + 1;
       for (const p of rows) {
         if (y > PH - BOT) newPage(true);
-        const dim = fmtInUnit(p.wmm, unit) + '×' + fmtInUnit(p.hmm, unit) + unit;
+        const dim = dimLabel(p, unit, true);
         page.lines.push({ text: fit(partLabel(p) || '—', W.label, 3.2), x: COL.label, y, size: 3.2, color: '#2b3442' });
         page.lines.push({ text: fit(p.name || '—', W.name, 3.2), x: COL.name, y, size: 3.2, color: '#3f4a5a' });
-        page.lines.push({ text: dim, x: COL.dim, y, size: 3.2, color: '#3f4a5a' });
+        page.lines.push({ text: fit(dim, W.dim, 3.2), x: COL.dim, y, size: 3.2, color: '#3f4a5a' });
         page.lines.push({ text: '×' + (p.qty || 0), x: COL.qty, y, size: 3.2, color: '#3f4a5a' });
         page.lines.push({ text: fit(cutFoldBrief(p), W.fold, 3.2), x: COL.fold, y, size: 3.2, color: '#566173' });
         page.lines.push({ text: fit(p.group || '', W.group, 3.2), x: COL.group, y, size: 3.2, color: '#7d8794' });
@@ -245,75 +245,179 @@
       `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.pdf`;
   }
 
-  function drawFolds(doc, it) {
+  /** 从共享几何绘制全部内部元素。it.rotated 时统一做 90° 坐标变换。 */
+  function drawFeatures(doc, it) {
     const p = it.ref;
-    const f = p && p.folds;
-    if (!f || p.shape === 'circle' || !(p.wmm > 0) || !(p.hmm > 0)) return;
+    if (!(p.wmm > 0) || !(p.hmm > 0) || !global.CardGeometry) return;
     const W = p.wmm, H = p.hmm;
+    const g = global.CardGeometry.geometry(p);
     const map = it.rotated
       ? (u, v) => [it.x + (H - v), it.y + u]
       : (u, v) => [it.x + u, it.y + v];
+    const seg = (ln) => {
+      const a = map(ln.x1, ln.y1), b = map(ln.x2, ln.y2);
+      doc.line(P(a[0]), P(a[1]), P(b[0]), P(b[1]));
+    };
     doc.setDrawColor(70, 76, 88);
     doc.setLineWidth(P(0.18));
     doc.setLineDashPattern([P(2.2), P(1.8)], 0);
-    const line = (u1, v1, u2, v2) => {
-      const a = map(u1, v1), b = map(u2, v2);
-      doc.line(P(a[0]), P(a[1]), P(b[0]), P(b[1]));
-    };
-    for (const c of f.vert) line(c, 0, c, H);
-    for (const c of f.horiz) line(0, c, W, c);
-    if (f.diag) line(0, 0, W, H);
+    for (const ln of g.folds) seg(ln);
     doc.setLineDashPattern([], 0);
     doc.setDrawColor(30, 30, 30);
+    doc.setLineWidth(P(0.2));
+    if (g.holes.length) {
+      // 镂空按外轮廓裁切，圆形镂空可以超出零件边界形成圆弧切口
+      doc.saveGraphicsState();
+      if (p.shape === 'circle') {
+        doc.circle(P(it.x + it.w / 2), P(it.y + it.h / 2), P(it.w / 2), null);
+      } else if (p.shape === 'rounded') {
+        const rad = Math.min(p.radius || 0, it.w / 2, it.h / 2);
+        doc.roundedRect(P(it.x), P(it.y), P(it.w), P(it.h), P(rad), P(rad), null);
+      } else {
+        doc.rect(P(it.x), P(it.y), P(it.w), P(it.h), null);
+      }
+      doc.clip();
+      doc.discardPath();
+      doc.setDrawColor(30, 30, 30);
+      doc.setFillColor(255, 255, 255);
+      doc.setLineWidth(P(0.2));
+      for (const h of g.holes) {
+        if (h.shape === 'circle') {
+          const c = map(h.x, h.y);
+          doc.circle(P(c[0]), P(c[1]), P(h.d / 2), 'FD');
+        } else {
+          const a = map(h.x, h.y), b = map(h.x + h.w, h.y + h.h);
+          doc.rect(P(Math.min(a[0], b[0])), P(Math.min(a[1], b[1])), P(Math.abs(b[0] - a[0])), P(Math.abs(b[1] - a[1])), 'FD');
+        }
+      }
+      doc.restoreGraphicsState();
+    }
+    for (const sl of g.slots) for (const ln of sl.segments) seg(ln);
+    doc.setLineWidth(P(0.18));
+    for (const ln of g.lines) seg(ln);
+    for (const crv of g.curves) {
+      const pts = global.CardGeometry.sampleCurve(crv.points, 12, crv.bend).map(q => map(q.x, q.y));
+      for (let i = 1; i < pts.length; i++) doc.line(P(pts[i - 1][0]), P(pts[i - 1][1]), P(pts[i][0]), P(pts[i][1]));
+    }
+    for (const ring of g.rings) {
+      const c = map(ring.x, ring.y);
+      doc.circle(P(c[0]), P(c[1]), P(ring.d / 2), 'S');
+    }
+    doc.setLineWidth(P(0.18));
+    for (const box of g.rectLines) {
+      const a = map(box.x, box.y), b = map(box.x + box.w, box.y + box.h);
+      doc.rect(P(Math.min(a[0], b[0])), P(Math.min(a[1], b[1])), P(Math.abs(b[0] - a[0])), P(Math.abs(b[1] - a[1])), 'S');
+    }
+    for (const pt of g.points) {
+      seg({ x1: pt.x - 1, y1: pt.y, x2: pt.x + 1, y2: pt.y });
+      seg({ x1: pt.x, y1: pt.y - 1, x2: pt.x, y2: pt.y + 1 });
+    }
   }
 
-  /** 镂空（白色挖空）和切口（沿边往里切的细线，不挖穿）。 */
-  function drawCuts(doc, it) {
-    const p = it.ref;
-    if (!p || !p.cutsSpec || p.shape === 'circle' || !(p.wmm > 0) || !(p.hmm > 0) || !window.CardParse) return;
-    const g = window.CardParse.buildCuts(p.cutsSpec, p.wmm, p.hmm);
-    if (!g.holes.length && !g.slots.length) return;
-    const W = p.wmm, H = p.hmm;
-    const map = it.rotated
-      ? (u, v) => [it.x + (H - v), it.y + u]
-      : (u, v) => [it.x + u, it.y + v];
-    doc.setDrawColor(30, 30, 30);
-    doc.setLineWidth(P(0.2));
-    doc.setFillColor(255, 255, 255);
+  /* ---------------- 零件背景 ---------------- */
+  const bgImages = new Map();
+  const bgImageLoads = new Map();
 
-    const rectFill = (x, y, w, h, mode) => {
-      const a = map(x, y), b = map(x + w, y + h);
-      doc.rect(P(Math.min(a[0], b[0])), P(Math.min(a[1], b[1])),
-        P(Math.abs(b[0] - a[0])), P(Math.abs(b[1] - a[1])), mode || 'FD');
-    };
-    for (const h of g.holes) rectFill(h.x, h.y, h.w, h.h);
-
-    const seg = (u1, v1, u2, v2) => {
-      const a = map(u1, v1), b = map(u2, v2);
-      doc.line(P(a[0]), P(a[1]), P(b[0]), P(b[1]));
-    };
-    for (const sl of g.slots) {
-      const o = sl.offset, d = sl.depth, m = sl.mouth || 0;
-      const half = m / 2;
-      if (m > 0.25) {
-        if (sl.side === 'left') {
-          seg(0, o - half, d, o - half); seg(d, o - half, d, o + half); seg(d, o + half, 0, o + half);
-        } else if (sl.side === 'right') {
-          seg(W, o - half, W - d, o - half); seg(W - d, o - half, W - d, o + half); seg(W - d, o + half, W, o + half);
-        } else if (sl.side === 'top') {
-          seg(o - half, 0, o - half, d); seg(o - half, d, o + half, d); seg(o + half, d, o + half, 0);
-        } else {
-          seg(o - half, H, o - half, H - d); seg(o - half, H - d, o + half, H - d); seg(o + half, H - d, o + half, H);
-        }
-      } else if (sl.side === 'left') seg(0, o, d, o);
-      else if (sl.side === 'right') seg(W, o, W - d, o);
-      else if (sl.side === 'top') seg(o, 0, o, d);
-      else seg(o, H, o, H - d);
+  async function loadBackground(src) {
+    if (bgImages.has(src)) return bgImages.get(src);
+    if (!bgImageLoads.has(src)) {
+      bgImageLoads.set(src, new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => { bgImages.set(src, img); resolve(img); };
+        img.onerror = () => reject(new Error('背景图片加载失败，请重新选择图片'));
+        img.src = src;
+      }));
     }
+    try {
+      return await bgImageLoads.get(src);
+    } catch (err) {
+      bgImageLoads.delete(src);
+      throw err;
+    }
+  }
+
+  async function prepareBackgrounds(layout) {
+    const sources = new Set();
+    for (const pg of layout.pages) for (const it of pg.items) {
+      if (!it.ref) continue;
+      const bg = global.CardGeometry.backgroundFor(it.ref, it.instanceIndex);
+      if (bg.bgImage) sources.add(bg.bgImage);
+    }
+    await Promise.all([...sources].map(loadBackground));
+  }
+
+  function fillOuter(doc, it, color) {
+    const m = /^#([0-9a-f]{6})$/i.exec(color || '');
+    if (!m) return;
+    const n = parseInt(m[1], 16);
+    doc.setFillColor((n >> 16) & 255, (n >> 8) & 255, n & 255);
+    if (it.ref.shape === 'circle') doc.circle(P(it.x + it.w / 2), P(it.y + it.h / 2), P(it.w / 2), 'F');
+    else if (it.ref.shape === 'rounded') {
+      const rad = Math.min(it.ref.radius || 0, it.w / 2, it.h / 2);
+      doc.roundedRect(P(it.x), P(it.y), P(it.w), P(it.h), P(rad), P(rad), 'F');
+    } else doc.rect(P(it.x), P(it.y), P(it.w), P(it.h), 'F');
+  }
+
+  function traceOuter(ctx, p) {
+    const W = p.wmm, H = p.hmm;
+    ctx.beginPath();
+    if (p.shape === 'circle') {
+      ctx.arc(W / 2, H / 2, W / 2, 0, Math.PI * 2);
+    } else if (p.shape === 'rounded' && (p.radius || 0) > 0) {
+      const r = Math.min(p.radius || 0, W / 2, H / 2);
+      ctx.moveTo(r, 0); ctx.lineTo(W - r, 0); ctx.arcTo(W, 0, W, r, r);
+      ctx.lineTo(W, H - r); ctx.arcTo(W, H, W - r, H, r);
+      ctx.lineTo(r, H); ctx.arcTo(0, H, 0, H - r, r);
+      ctx.lineTo(0, r); ctx.arcTo(0, 0, r, 0, r); ctx.closePath();
+    } else ctx.rect(0, 0, W, H);
+  }
+
+  /** 图片按 305dpi 栅格化；旋转坐标与 drawFeatures 保持一致。 */
+  function backgroundCanvas(p, rotated, img) {
+    const scale = 12, W = p.wmm, H = p.hmm;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round((rotated ? H : W) * scale));
+    canvas.height = Math.max(1, Math.round((rotated ? W : H) * scale));
+    const ctx = canvas.getContext('2d');
+    if (rotated) { ctx.translate(H * scale, 0); ctx.rotate(Math.PI / 2); }
+    ctx.scale(scale, scale);
+    traceOuter(ctx, p);
+    ctx.clip();
+    const sw = img.naturalWidth || img.width, sh = img.naturalHeight || img.height;
+    const box = global.CardGeometry.backgroundBox(Object.assign({}, p, {
+      bgImageW: p.bgImageW || sw,
+      bgImageH: p.bgImageH || sh,
+    }));
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, box.x, box.y, box.w, box.h);
+    return canvas;
+  }
+
+  function drawBackground(doc, it, opts) {
+    const p = global.CardGeometry.backgroundFor(it.ref, it.instanceIndex);
+    fillOuter(doc, it, p.bgColor);
+    if (!p.bgImage) return;
+    const img = bgImages.get(p.bgImage);
+    if (!img) throw new Error('背景图片尚未加载完成');
+    if (!opts.bgRasters) opts.bgRasters = new Map();
+    const custom = it.ref.bgMode === 'each' && it.ref.bgInstances && it.ref.bgInstances[it.instanceIndex];
+    const key = p.id + '|' + (custom ? it.instanceIndex : 'common') + '|' + (it.rotated ? 1 : 0);
+    let raster = opts.bgRasters.get(key);
+    if (!raster) {
+      raster = backgroundCanvas(p, !!it.rotated, img).toDataURL('image/png');
+      opts.bgRasters.set(key, raster);
+    }
+    doc.addImage(raster, 'PNG', P(it.x), P(it.y), P(it.w), P(it.h), 'part-bg-' + key, 'FAST');
   }
 
   function drawPart(doc, it, opts, skipOuter) {
     const p = it.ref;
+    drawBackground(doc, it, opts);
+    drawFeatures(doc, it);
+    // 外轮廓最后画，避免被镂空的白色区域盖住
+    doc.setDrawColor(30, 30, 30);
+    doc.setLineWidth(P(0.22));
     if (p.shape === 'circle') {
       doc.circle(P(it.x + it.w / 2), P(it.y + it.h / 2), P(it.w / 2), 'S');
     } else if (p.shape === 'rounded') {
@@ -322,14 +426,12 @@
     } else {
       doc.rect(P(it.x), P(it.y), P(it.w), P(it.h), 'S');
     }
-    drawFolds(doc, it);
-    drawCuts(doc, it);
     if (skipOuter) return;
 
-    // 标号和尺寸都放在零件外侧左上角，同一行排开
+    // 标号、零件名和尺寸都放在零件外侧左上角，同一行排开
     let tx = it.x + 0.6;
     const ty = it.y - 1.1;
-    const lb = opts.showPartNo ? partLabel(p) : '';
+    const lb = opts.showPartNo ? partOutsideLabel(p) : '';
     if (lb) {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8);
@@ -341,7 +443,9 @@
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(6.5);
       doc.setTextColor(125, 135, 148);
-      doc.text(fmtInUnit(it.w, opts.unit) + 'x' + fmtInUnit(it.h, opts.unit), P(tx), P(ty));
+      doc.text(p.shape === 'circle'
+        ? 'Ø' + fmtInUnit(p.wmm, opts.unit) + ' (R' + fmtInUnit(p.wmm / 2, opts.unit) + ')'
+        : fmtInUnit(it.w, opts.unit) + 'x' + fmtInUnit(it.h, opts.unit), P(tx), P(ty));
     }
     doc.setTextColor(30, 30, 30);
   }
@@ -350,7 +454,7 @@
   function hasCjkLabels(pg, opts) {
     if (!opts.showPartNo) return false;
     return pg.items.some(it => {
-      const lb = partLabel(it.ref);
+      const lb = partOutsideLabel(it.ref);
       return lb && /[^\x00-\x7F]/.test(lb);
     });
   }
@@ -364,7 +468,7 @@
     ctx.textBaseline = 'alphabetic';
     for (const it of pg.items) {
       const p = it.ref;
-      const lb = partLabel(p);
+      const lb = partOutsideLabel(p);
       if (!lb) continue;
       const y = (it.y - 1.1) * scale;
       let x = (it.x + 0.6) * scale;
@@ -376,7 +480,9 @@
         x += 1.6 * scale;
         ctx.font = (2.6 * scale) + 'px ' + LEGEND_FONT;
         ctx.fillStyle = '#7d8794';
-        ctx.fillText(fmtInUnit(it.w, opts.unit) + 'x' + fmtInUnit(it.h, opts.unit), x, y);
+        ctx.fillText(p.shape === 'circle'
+          ? dimLabel(p, opts.unit, false)
+          : fmtInUnit(it.w, opts.unit) + '×' + fmtInUnit(it.h, opts.unit), x, y);
       }
     }
     doc.addImage(cv.toDataURL('image/png'), 'PNG', 0, 0, P(pw), P(ph), undefined, 'FAST');
@@ -404,10 +510,11 @@
    * @param {Object} layout CardPacker.layout 的返回值
    * @param {Object} opts { pageW, pageH, margin, showLabels, showPartNo, showInfo, showList, parts, unit }
    */
-  function buildPdf(layout, opts) {
+  async function buildPdf(layout, opts) {
     const jsPDF = global.jspdf && global.jspdf.jsPDF;
     if (!jsPDF) throw new Error('PDF 库未加载，请检查网络后刷新重试');
     if (!layout || !layout.pages.length) throw new Error('没有可导出的页面');
+    await prepareBackgrounds(layout);
 
     const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait' });
     const pageW = opts.pageW, pageH = opts.pageH, margin = opts.margin;
@@ -452,8 +559,8 @@
     return doc;
   }
 
-  function exportPdf(layout, opts) {
-    const doc = buildPdf(layout, opts);
+  async function exportPdf(layout, opts) {
+    const doc = await buildPdf(layout, opts);
     doc.save((opts && opts.fileName) || autoName('卡纸A4'));
     return doc;
   }

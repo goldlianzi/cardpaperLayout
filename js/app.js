@@ -6,14 +6,23 @@
 
   const state = {
     unit: 'cm',
-    parts: [], // { id, shape, wmm, hmm, qty, radius, thumb, raw, group }
+    parts: [], // 外轮廓 + features 内部元素，所有尺寸均为 mm
     groups: [], // 份（按颜色或手动添加），每份单独排版、单独换纸打印
     svgPages: [], // 粘贴的 SVG 模板：[{ svg, wmm, hmm }]
+    selectedPartId: null,
+    view: 'editor',
+    projectName: '',
   };
   let idSeq = 1;
   let layoutCache = null;
   let previewTimer = null;
   let ocrBusy = false;
+  let editorApi = null;
+  const history = { past: [], future: [] };
+  const STORAGE_KEY = 'cardpaper-a4-project-v1';
+  let saveTimer = null;
+  const editSnapshots = new WeakMap();
+  const bgMetaLoads = new Set();
 
   const TEMPLATE_TEXT = [
     '说明：竖折痕＝折线从上到下（把宽度分段）；横折痕＝折线从左到右（把高度分段）；左/右留是竖线，上/下留是横线；对角线＝左上到右下',
@@ -23,6 +32,279 @@
     '大正方形斜撑\t白色\t10 × 10\t1\t左留 1 cm 竖折痕（折线距左边 1 cm）、底留 1 cm 横折痕（折线距底边 1 cm）、对角线折痕（左上到右下）',
     '长条支撑\t白色\t3 × 9\t2\t无折痕',
   ].join('\n');
+
+  /* ---------------- 项目、历史与本机保存 ---------------- */
+  function copy(value) { return JSON.parse(JSON.stringify(value)); }
+  function snapshot() {
+    return copy({ unit: state.unit, parts: state.parts, groups: state.groups, svgPages: state.svgPages });
+  }
+  function normalizeBackgroundFields(bg) {
+    bg.bgColor = /^#[0-9a-f]{6}$/i.test(bg.bgColor || '') ? bg.bgColor : '';
+    bg.bgImage = /^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(bg.bgImage || '') ? bg.bgImage : '';
+    bg.bgFit = bg.bgFit === 'contain' ? 'contain' : 'cover';
+    bg.bgScale = window.CardGeometry.clampBgScale(bg.bgScale);
+    bg.bgImageW = Number(bg.bgImageW) > 0 ? Number(bg.bgImageW) : 0;
+    bg.bgImageH = Number(bg.bgImageH) > 0 ? Number(bg.bgImageH) : 0;
+    bg.bgX = Number(bg.bgX) || 0;
+    bg.bgY = Number(bg.bgY) || 0;
+  }
+  function clampBackgroundFields(p, bg) {
+    if (!bg.bgImage) return;
+    const effective = Object.assign({}, p, bg);
+    window.CardGeometry.clampBackground(effective);
+    bg.bgX = effective.bgX;
+    bg.bgY = effective.bgY;
+  }
+  function normalizeParts() {
+    let maxId = 0;
+    for (const p of state.parts) {
+      p.id = Number(p.id) || (++maxId);
+      if (p.id > maxId) maxId = p.id;
+      p.qty = clamp(Math.round(Number(p.qty) || 0), 0, 500);
+      p.wmm = Number(p.wmm) || 0;
+      p.hmm = Number(p.hmm) || 0;
+      if (p.shape === 'circle') p.hmm = p.wmm;
+      normalizeBackgroundFields(p);
+      clampBackgroundFields(p, p);
+      p.bgMode = p.bgMode === 'each' ? 'each' : 'same';
+      const rawInstances = p.bgInstances && typeof p.bgInstances === 'object' && !Array.isArray(p.bgInstances) ? p.bgInstances : {};
+      p.bgInstances = {};
+      for (const key of Object.keys(rawInstances)) {
+        const index = Number(key);
+        const bg = rawInstances[key];
+        if (!Number.isInteger(index) || index < 0 || index >= 500 || !bg || typeof bg !== 'object') continue;
+        normalizeBackgroundFields(bg);
+        clampBackgroundFields(p, bg);
+        p.bgInstances[index] = bg;
+      }
+      window.CardGeometry.ensureFeatures(p);
+      if (p.group) ensureGroup(p.group);
+    }
+    idSeq = Math.max(idSeq, maxId + 1);
+    if (!partById(state.selectedPartId)) state.selectedPartId = state.parts.length ? state.parts[0].id : null;
+  }
+  function ensureBackgroundMetadata() {
+    for (const p of state.parts) {
+      const targets = [{ index: null, bg: p }];
+      for (const key of Object.keys(p.bgInstances || {})) targets.push({ index: Number(key), bg: p.bgInstances[key] });
+      for (const entry of targets) {
+        const bg = entry.bg;
+        if (!bg.bgImage || (bg.bgImageW > 0 && bg.bgImageH > 0)) continue;
+        const key = p.id + '|' + entry.index + '|' + bg.bgImage;
+        if (bgMetaLoads.has(key)) continue;
+        bgMetaLoads.add(key);
+        const img = new Image();
+        const src = bg.bgImage;
+        img.onload = () => {
+          bgMetaLoads.delete(key);
+          const current = partById(p.id);
+          const currentBg = entry.index == null ? current : current && current.bgInstances && current.bgInstances[entry.index];
+          if (!currentBg || currentBg.bgImage !== src) return;
+          currentBg.bgImageW = img.naturalWidth || img.width;
+          currentBg.bgImageH = img.naturalHeight || img.height;
+          clampBackgroundFields(current, currentBg);
+          if (editorApi) editorApi.refresh();
+          scheduleRender();
+          scheduleSave();
+        };
+        img.onerror = () => bgMetaLoads.delete(key);
+        img.src = src;
+      }
+    }
+  }
+  function updateHistoryButtons() {
+    $('#undoBtn').disabled = !history.past.length;
+    $('#redoBtn').disabled = !history.future.length;
+  }
+  function recordHistory(before) {
+    if (!before || JSON.stringify(before) === JSON.stringify(snapshot())) return;
+    history.past.push(before);
+    if (history.past.length > 50) history.past.shift();
+    history.future = [];
+    updateHistoryButtons();
+  }
+  function beginChange() { return snapshot(); }
+  function scheduleSave() {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveLocal, 250);
+  }
+  function afterChange(options) {
+    const opts = options || {};
+    normalizeParts();
+    ensureBackgroundMetadata();
+    if (opts.table !== false) renderTable();
+    if (opts.editor !== false && editorApi) editorApi.refresh();
+    if (opts.layout !== false) scheduleRender();
+    if (opts.save !== false) scheduleSave();
+    updateHistoryButtons();
+  }
+  function endChange(before) {
+    recordHistory(before);
+    afterChange();
+  }
+  function updatePart(id, mutator, label) {
+    const p = partById(id);
+    if (!p) return;
+    const before = beginChange();
+    mutator(p);
+    state.selectedPartId = id;
+    if (p.group) ensureGroup(p.group);
+    pruneGroups();
+    endChange(before, label);
+  }
+  function restoreData(data) {
+    state.unit = data.unit === 'mm' ? 'mm' : 'cm';
+    state.parts = Array.isArray(data.parts) ? copy(data.parts) : [];
+    state.groups = Array.isArray(data.groups) ? data.groups.slice() : [];
+    state.svgPages = Array.isArray(data.svgPages) ? copy(data.svgPages) : [];
+    state.selectedPartId = null;
+    if (Object.prototype.hasOwnProperty.call(data, 'name')) state.projectName = typeof data.name === 'string' ? data.name : '';
+    normalizeParts();
+    document.querySelectorAll('input[name="unit"]').forEach(r => { r.checked = r.value === state.unit; });
+    if (data.params) {
+      const map = { margin: '#marginInput', gap: '#gapInput' };
+      for (const key of Object.keys(map)) if (data.params[key] != null) $(map[key]).value = data.params[key];
+      const checks = { allowRotate: '#rotateInput', showLabels: '#labelInput', showPartNo: '#partNoInput', showInfo: '#infoInput', showList: '#listInput' };
+      for (const key of Object.keys(checks)) if (data.params[key] != null) $(checks[key]).checked = !!data.params[key];
+    }
+  }
+  function restoreKeepSelection(data) {
+    const selected = state.selectedPartId;
+    restoreData(data);
+    if (partById(selected)) state.selectedPartId = selected;
+  }
+  function undo() {
+    if (!history.past.length) return;
+    history.future.push(snapshot());
+    restoreKeepSelection(history.past.pop());
+    afterChange();
+  }
+  function redo() {
+    if (!history.future.length) return;
+    history.past.push(snapshot());
+    restoreKeepSelection(history.future.pop());
+    afterChange();
+  }
+  function projectData() {
+    const data = snapshot();
+    return Object.assign({ kind: 'cardpaper-a4', version: 1, savedAt: new Date().toISOString() }, data, { name: state.projectName, params: readParams() });
+  }
+  function saveLocal() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(projectData()));
+      $('#saveStatus').textContent = '已自动保存';
+    } catch (err) {
+      $('#saveStatus').textContent = '本机保存空间不足，请使用“保存项目”备份';
+    }
+  }
+  function loadLocal() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return false;
+      const data = JSON.parse(raw);
+      if (!data || data.kind !== 'cardpaper-a4' || !Array.isArray(data.parts)) return false;
+      restoreData(data);
+      return true;
+    } catch (err) { return false; }
+  }
+  function defaultProjectName() {
+    const d = new Date(), pad = n => String(n).padStart(2, '0');
+    return `卡纸项目-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+  }
+  function sanitizeProjectName(raw) {
+    return String(raw || '')
+      .replace(/\.cardpaper\.json$|\.json$/i, '')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/[. ]+$/g, '')
+      .slice(0, 80) || defaultProjectName();
+  }
+  function saveProjectFile() {
+    const suggested = state.projectName || defaultProjectName();
+    const input = window.prompt('给项目起个名字（用作保存的文件名）：', suggested);
+    if (input === null) return;
+    const name = sanitizeProjectName(input);
+    state.projectName = name;
+    const blob = new Blob([JSON.stringify(projectData(), null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${name}.cardpaper.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(projectData())); } catch (err) { /* 空间不足时由自动保存提示 */ }
+    $('#saveStatus').textContent = '项目文件已保存：' + name;
+  }
+  async function openProjectFile(file) {
+    try {
+      const data = JSON.parse(await file.text());
+      if (!data || data.kind !== 'cardpaper-a4' || !Array.isArray(data.parts)) throw new Error('不是有效的卡纸项目文件');
+      const before = beginChange();
+      restoreData(data);
+      state.projectName = typeof data.name === 'string' ? data.name : '';
+      recordHistory(before);
+      afterChange();
+      switchView(state.parts.length ? 'editor' : 'list');
+      $('#saveStatus').textContent = '项目已打开' + (state.projectName ? '：' + state.projectName : '');
+    } catch (err) {
+      window.alert('打开项目失败：' + (err && err.message ? err.message : err));
+    }
+  }
+
+  function switchView(view) {
+    state.view = view;
+    document.querySelectorAll('.view-tab').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
+    document.querySelectorAll('.workspace-view').forEach(el => el.classList.toggle('active', el.id === view + 'View'));
+    if (view === 'editor' && editorApi) editorApi.refresh();
+    if (view === 'layout') renderPreview();
+  }
+
+  function selectPart(id) {
+    if (!partById(id)) return;
+    state.selectedPartId = id;
+    switchView('editor');
+    if (editorApi) editorApi.refresh();
+  }
+  function createPart(shape) {
+    const before = beginChange();
+    if (state.svgPages.length) state.svgPages = [];
+    const mech = nextMechNo();
+    const dims = shape === 'circle' ? [50, 50] : [60, 80];
+    const p = {
+      id: idSeq++, shape, wmm: dims[0], hmm: dims[1], qty: 1,
+      radius: shape === 'rounded' ? 5 : 0, thumb: null, raw: '',
+      name: shape === 'circle' ? '圆形零件' : shape === 'rounded' ? '圆角零件' : '矩形零件',
+      group: currentAddGroup(), mech, no: 1, features: [],
+    };
+    state.parts.push(p);
+    state.selectedPartId = p.id;
+    endChange(before);
+    switchView('editor');
+  }
+  function duplicatePart(id) {
+    const source = partById(id);
+    if (!source) return;
+    const before = beginChange();
+    const p = copy(source);
+    p.id = idSeq++;
+    p.name = (source.name || '零件') + ' 副本';
+    p.no = Math.max(0, ...state.parts.filter(x => x.mech === source.mech).map(x => x.no || 0)) + 1;
+    p.features = window.CardGeometry.cloneFeatures(window.CardGeometry.ensureFeatures(source));
+    state.parts.push(p);
+    state.selectedPartId = p.id;
+    endChange(before);
+  }
+  function deletePart(id) {
+    const p = partById(id);
+    if (!p) return;
+    const before = beginChange();
+    state.parts = state.parts.filter(x => x.id !== id);
+    state.selectedPartId = state.parts.length ? state.parts[0].id : null;
+    pruneGroups();
+    endChange(before);
+  }
 
   /* ---------------- 单位换算 ---------------- */
   function toMm(v) { return state.unit === 'mm' ? v : v * 10; }
@@ -73,27 +355,9 @@
   const escAttr = v => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
   function foldSummary(p) {
-    const f = p.folds;
-    const cut = p.cutsSpec && window.CardParse
-      ? window.CardParse.cutBrief(p.cutsSpec, p.wmm, p.hmm) : '';
-    let fs = '';
-    if (!f) {
-      fs = p.foldText
-        ? (/无折痕|不折|没有折痕/.test(p.foldText) ? '无' : (cut ? '' : '?'))
-        : '';
-    } else {
-      const bits = [];
-      if (f.vert.length) bits.push('竖' + f.vert.length);
-      if (f.horiz.length) bits.push('横' + f.horiz.length);
-      if (f.diag) bits.push('对角');
-      fs = bits.join('·');
-    }
-    return [fs, cut].filter(Boolean).join('·');
-  }
-
-  function cutsGeometry(p) {
-    if (!p || !p.cutsSpec || !window.CardParse) return null;
-    return window.CardParse.buildCuts(p.cutsSpec, p.wmm, p.hmm);
+    const brief = window.CardGeometry ? window.CardGeometry.brief(p) : '';
+    if (brief) return brief;
+    return p.foldText && /无折痕|不折|没有折痕/.test(p.foldText) ? '无' : '';
   }
 
   function foldTitle(p) {
@@ -118,13 +382,14 @@
     for (const p of state.parts) {
       const tr = document.createElement('tr');
       tr.dataset.id = String(p.id);
+      if (p.id === state.selectedPartId) tr.classList.add('selected-row');
       const thumb = p.thumb
         ? `<img src="${p.thumb}" alt=""${p.raw ? ` title="识别原文：${p.raw}"` : ''}>`
         : (p.raw ? `<span class="thumb-none" title="识别原文：${escAttr(p.raw)}">?</span>` : '<span class="thumb-none">–</span>');
-      const f = foldSummary(p);
       tr.innerHTML =
         `<td class="no-cell" title="机关 ${p.mech || '?'} 的第 ${p.no || '?'} 个组件">${partLabel(p) || '–'}</td>` +
         `<td class="thumb">${thumb}</td>` +
+        `<td><input class="name" data-field="name" type="text" value="${escAttr(p.name || '')}" placeholder="零件名"></td>` +
         `<td><select data-field="shape">` +
         `<option value="rect">矩形</option>` +
         `<option value="circle">圆形</option>` +
@@ -134,9 +399,8 @@
         `<td><input class="num" data-field="h" type="number" min="0.1" step="0.1" value="${fmtNum(p.hmm)}" ${p.shape === 'circle' ? 'disabled' : ''}></td>` +
         `<td><input class="num" data-field="qty" type="number" min="0" step="1" value="${p.qty}"></td>` +
         `<td><select data-field="group" title="调整这个零件属于哪一份">${groupOptions(p.group || '第 1 份')}</select></td>` +
-        `<td class="fold-cell" title="${escAttr(foldTitle(p))}">${f || ''}</td>` +
         `<td><input class="num" data-field="radius" type="number" min="0" step="0.5" value="${fmtNum(p.radius || 0)}" ${p.shape !== 'rounded' ? 'disabled' : ''}></td>` +
-        `<td><button class="icon-btn" data-action="del" title="删除此行">✕</button></td>`;
+        `<td class="row-actions"><button class="icon-btn" data-action="edit" title="在画布里编辑">编辑</button><button class="icon-btn" data-action="del" title="删除此行">✕</button></td>`;
       tr.querySelector('select').value = p.shape;
       body.appendChild(tr);
     }
@@ -215,7 +479,7 @@
     }
     $('#tableHint').textContent =
       '当前单位：' + (state.unit === 'mm' ? '毫米' : '厘米') +
-      ' · 圆形“宽”即直径 · 折痕方向见示例模板。';
+      ' · 圆形“宽”即直径（半径=直径的一半） · 折痕方向见示例模板。';
   }
 
   function partById(id) { return state.parts.find(p => p.id === id); }
@@ -225,6 +489,13 @@
     if (!p || !(p.mech > 0) || !(p.no > 0)) return '';
     const nm = String(p.mechName || '').trim();
     return (nm || p.mech) + '-' + p.no;
+  }
+  /** 零件外侧标注：标号后面带上零件名。 */
+  function partOutsideLabel(p) {
+    const label = partLabel(p);
+    const name = String(p && p.name || '').trim();
+    if (!label) return name;
+    return name ? label + ' ' + name : label;
   }
   /** 新机关号 = 现有最大机关号 + 1。 */
   function nextMechNo() {
@@ -243,6 +514,11 @@
     return measureCtx.measureText(String(text || '')).width * fontMm / 100;
   }
 
+  partsBody().addEventListener('focusin', e => {
+    const control = e.target.closest('[data-field]');
+    if (control && !editSnapshots.has(control)) editSnapshots.set(control, beginChange());
+  });
+
   partsBody().addEventListener('input', e => {
     const input = e.target.closest('input[data-field]');
     if (!input) return;
@@ -250,6 +526,14 @@
     const p = partById(Number(tr.dataset.id));
     if (!p) return;
     const field = input.dataset.field;
+    if (field === 'name') {
+      p.name = input.value;
+      state.selectedPartId = p.id;
+      scheduleRender();
+      scheduleSave();
+      if (editorApi) editorApi.refresh();
+      return;
+    }
     const v = parseFloat(input.value);
     const val = isNaN(v) ? 0 : v;
     if (field === 'w') {
@@ -266,11 +550,27 @@
     } else if (field === 'radius') {
       p.radius = Math.max(0, toMm(val));
     }
+    state.selectedPartId = p.id;
     updateCount();
     scheduleRender();
+    scheduleSave();
+    if (editorApi) editorApi.refresh();
   });
 
   partsBody().addEventListener('change', e => {
+    const control = e.target.closest('[data-field]');
+    const before = control ? (editSnapshots.get(control) || beginChange()) : null;
+    if (control) editSnapshots.delete(control);
+    if (control && control.dataset.field === 'name') {
+      const p = partById(Number(control.closest('tr').dataset.id));
+      if (p) {
+        p.name = control.value.trim();
+        control.value = p.name;
+        recordHistory(before);
+        afterChange({ table: false });
+      }
+      return;
+    }
     const groupSel = e.target.closest('select[data-field="group"]');
     if (groupSel) {
       const tr = groupSel.closest('tr');
@@ -279,30 +579,37 @@
       const v = groupSel.value;
       if (!v) { renderTable(); return; }
       p.group = v === '__new__' ? ensureGroup(newGroupName()) : v;
+      state.selectedPartId = p.id;
       pruneGroups();
-      renderTable();
-      scheduleRender();
+      recordHistory(before);
+      afterChange();
       return;
     }
     const sel = e.target.closest('select[data-field="shape"]');
-    if (!sel) return;
-    const tr = sel.closest('tr');
-    const p = partById(Number(tr.dataset.id));
-    if (!p) return;
-    p.shape = sel.value;
-    if (p.shape === 'circle') p.hmm = p.wmm;
-    renderTable();
-    scheduleRender();
+    if (sel) {
+      const tr = sel.closest('tr');
+      const p = partById(Number(tr.dataset.id));
+      if (!p) return;
+      p.shape = sel.value;
+      if (p.shape === 'circle') p.hmm = p.wmm;
+      state.selectedPartId = p.id;
+      recordHistory(before);
+      afterChange();
+      return;
+    }
+    if (control) {
+      recordHistory(before);
+      afterChange({ table: false });
+    }
   });
 
   partsBody().addEventListener('click', e => {
-    const btn = e.target.closest('button[data-action="del"]');
+    const btn = e.target.closest('button[data-action]');
     if (!btn) return;
     const tr = btn.closest('tr');
-    state.parts = state.parts.filter(p => p.id !== Number(tr.dataset.id));
-    pruneGroups();
-    renderTable();
-    scheduleRender();
+    const id = Number(tr.dataset.id);
+    if (btn.dataset.action === 'edit') { selectPart(id); return; }
+    if (btn.dataset.action === 'del') deletePart(id);
   });
 
   /* ---------------- 排版计算 ---------------- */
@@ -343,7 +650,7 @@
       for (const p of byGroup.get(g)) {
         const qty = Math.floor(p.qty || 0);
         if (qty <= 0 || !(p.wmm > 0) || !(p.hmm > 0)) continue;
-        for (let i = 0; i < qty; i++) instances.push({ w: p.wmm, h: p.hmm, ref: p });
+        for (let i = 0; i < qty; i++) instances.push({ w: p.wmm, h: p.hmm, ref: p, instanceIndex: i });
       }
       if (!instances.length) continue;
       const res = window.CardPacker.layout(instances, opts);
@@ -400,7 +707,7 @@
         const head = `第 ${i + 1} 页` + (groupCount > 1 && pg.group ? ` · ${pg.group}` : '');
         card.dataset.title = head + ' · 点击放大';
         card.title = '点击放大';
-        card.innerHTML = `<div class="page-head">${escAttr(head)}</div>` + pageSvg(pg, params);
+        card.innerHTML = `<div class="page-head">${escAttr(head)}</div>` + pageSvg(pg, params, i);
         pagesEl.appendChild(card);
       });
 
@@ -446,61 +753,12 @@
     $('#pdfBtn').disabled = !canExport;
   }
 
-  function dimText(p) { return `${fmtNum(p.wmm)}×${fmtNum(p.hmm)}`; }
-
-  /** 零件内部的折痕线（虚线）。it.rotated 时按 90° 顺时针变换到页面坐标。 */
-  function foldLineSvg(it) {
-    const p = it.ref;
-    const f = p && p.folds;
-    if (!f || p.shape === 'circle' || !(p.wmm > 0) || !(p.hmm > 0)) return '';
-    const W = p.wmm, H = p.hmm;
-    const map = it.rotated
-      ? (u, v) => [it.x + (H - v), it.y + u]
-      : (u, v) => [it.x + u, it.y + v];
-    const style = 'stroke="#5a6473" stroke-width="0.3" stroke-dasharray="2.2 1.8" fill="none"';
-    let s = '';
-    const line = (u1, v1, u2, v2) => {
-      const a = map(u1, v1), b = map(u2, v2);
-      s += `<line x1="${r2(a[0])}" y1="${r2(a[1])}" x2="${r2(b[0])}" y2="${r2(b[1])}" ${style}/>`;
-    };
-    for (const c of f.vert) line(c, 0, c, H);
-    for (const c of f.horiz) line(0, c, W, c);
-    if (f.diag) line(0, 0, W, H);
-    return s;
-  }
-
-  /** 零件内部的镂空（白色挖空）和切口（沿边往里切的细线）。 */
-  function cutSvg(it) {
-    const p = it.ref;
-    if (!p || !p.cutsSpec || p.shape === 'circle' || !(p.wmm > 0) || !(p.hmm > 0)) return '';
-    const g = cutsGeometry(p);
-    if (!g || (!g.holes.length && !g.slots.length)) return '';
-    const W = p.wmm, H = p.hmm;
-    const tf = it.rotated
-      ? `translate(${r2(it.x + H)} ${r2(it.y)}) rotate(90)`
-      : `translate(${r2(it.x)} ${r2(it.y)})`;
-    let s = `<g transform="${tf}">`;
-    for (const h of g.holes) {
-      s += `<rect x="${r2(h.x)}" y="${r2(h.y)}" width="${r2(h.w)}" height="${r2(h.h)}" fill="#ffffff" stroke="#2b3442" stroke-width="0.45"/>`;
+  function dimText(p) {
+    if (p.shape === 'circle') {
+      return `Ø${fmtNum(p.wmm)}（R${fmtNum(p.wmm / 2)}）`;
     }
-    for (const sl of g.slots) {
-      const o = sl.offset, d = sl.depth, m = sl.mouth || 0;
-      let path;
-      if (m > 0.25) {
-        const a = r2(o - m / 2), b = r2(o + m / 2);
-        if (sl.side === 'left') path = `M 0 ${a} L ${r2(d)} ${a} L ${r2(d)} ${b} L 0 ${b}`;
-        else if (sl.side === 'right') path = `M ${r2(W)} ${a} L ${r2(W - d)} ${a} L ${r2(W - d)} ${b} L ${r2(W)} ${b}`;
-        else if (sl.side === 'top') path = `M ${a} 0 L ${a} ${r2(d)} L ${b} ${r2(d)} L ${b} 0`;
-        else path = `M ${a} ${r2(H)} L ${a} ${r2(H - d)} L ${b} ${r2(H - d)} L ${b} ${r2(H)}`;
-      } else if (sl.side === 'left') path = `M 0 ${r2(o)} L ${r2(d)} ${r2(o)}`;
-      else if (sl.side === 'right') path = `M ${r2(W)} ${r2(o)} L ${r2(W - d)} ${r2(o)}`;
-      else if (sl.side === 'top') path = `M ${r2(o)} 0 L ${r2(o)} ${r2(d)}`;
-      else path = `M ${r2(o)} ${r2(H)} L ${r2(o)} ${r2(H - d)}`;
-      s += `<path d="${path}" fill="none" stroke="#2b3442" stroke-width="0.35"/>`;
-    }
-    return s + '</g>';
+    return `${fmtNum(p.wmm)}×${fmtNum(p.hmm)}`;
   }
-
 
   /* ---------------- SVG 模板模式 ---------------- */
   function syncSvgModeUI() {
@@ -553,30 +811,35 @@
 
   function enterSvgMode(pages) {
     const had = state.parts.length || state.svgPages.length;
+    const before = beginChange();
     state.svgPages = pages;
     state.parts = [];
     state.groups = [];
-    renderTable();
-    renderPreview();
+    state.selectedPartId = null;
+    recordHistory(before);
+    afterChange();
     return had;
   }
 
   function exitSvgMode() {
     if (!state.svgPages.length) return false;
+    const before = beginChange();
     state.svgPages = [];
-    renderTable();
-    renderPreview();
+    recordHistory(before);
+    afterChange();
     return true;
   }
 
   /** 清空全部记录（零件、份、SVG 模板），排版参数保留。 */
   function clearAllRecords() {
+    const before = beginChange();
     state.parts = [];
     state.groups = [];
     state.svgPages = [];
+    state.selectedPartId = null;
     layoutCache = null;
-    renderTable();
-    renderPreview();
+    recordHistory(before);
+    afterChange();
     const status = $('#ocrStatus');
     status.hidden = false;
     status.textContent = '已清空。';
@@ -620,27 +883,97 @@
     return '#fbf8f1';
   }
 
-  function pageSvg(pg, params) {
+  /** 内部元素统一从 CardGeometry 读取，编辑器、预览和 PDF 不再各自解释数据。 */
+  function featureSvg(it, clipId) {
+    const p = it.ref;
+    if (!(p.wmm > 0) || !(p.hmm > 0)) return '';
+    const W = p.wmm, H = p.hmm;
+    const g = window.CardGeometry.geometry(p);
+    const map = it.rotated
+      ? (u, v) => [it.x + (H - v), it.y + u]
+      : (u, v) => [it.x + u, it.y + v];
+    const line = (ln, style) => {
+      const a = map(ln.x1, ln.y1), b = map(ln.x2, ln.y2);
+      return `<line x1="${r2(a[0])}" y1="${r2(a[1])}" x2="${r2(b[0])}" y2="${r2(b[1])}" ${style}/>`;
+    };
+    let s = '<g class="part-features">';
+    for (const ln of g.folds) s += line(ln, 'stroke="#5a6473" stroke-width="0.3" stroke-dasharray="2.2 1.8" fill="none"');
+    if (g.holes.length) {
+      const transform = `translate(${r2(it.x)} ${r2(it.y)})` + (it.rotated ? ` translate(${r2(H)} 0) rotate(90)` : '');
+      s += `<defs><clipPath id="${clipId}"><g transform="${transform}">${partShapeSvg(p, '')}</g></clipPath></defs>` +
+        `<g clip-path="url(#${clipId})">`;
+      for (const h of g.holes) {
+        if (h.shape === 'circle') {
+          const c = map(h.x, h.y);
+          s += `<circle cx="${r2(c[0])}" cy="${r2(c[1])}" r="${r2(h.d / 2)}" fill="#fff" stroke="#2b3442" stroke-width="0.45"/>`;
+        } else {
+          const a = map(h.x, h.y), b = map(h.x + h.w, h.y + h.h);
+          s += `<rect x="${r2(Math.min(a[0], b[0]))}" y="${r2(Math.min(a[1], b[1]))}" width="${r2(Math.abs(b[0] - a[0]))}" height="${r2(Math.abs(b[1] - a[1]))}" fill="#fff" stroke="#2b3442" stroke-width="0.45"/>`;
+        }
+      }
+      s += '</g>';
+    }
+    for (const sl of g.slots) for (const ln of sl.segments) s += line(ln, 'stroke="#2b3442" stroke-width="0.35" fill="none"');
+    for (const ln of g.lines) s += line(ln, 'stroke="#2b3442" stroke-width="0.3" stroke-linecap="round"');
+    for (const crv of g.curves) {
+      const pts = crv.points.map(q => { const m = map(q.x, q.y); return { x: m[0], y: m[1] }; });
+      s += `<path d="${window.CardGeometry.curvePathD(pts, crv.bend)}" fill="none" stroke="#2b3442" stroke-width="0.35" stroke-linecap="round" stroke-linejoin="round"/>`;
+    }
+    for (const ring of g.rings) {
+      const c = map(ring.x, ring.y);
+      s += `<circle cx="${r2(c[0])}" cy="${r2(c[1])}" r="${r2(ring.d / 2)}" fill="none" stroke="#2b3442" stroke-width="0.35"/>`;
+    }
+    for (const box of g.rectLines) {
+      const a = map(box.x, box.y), b = map(box.x + box.w, box.y + box.h);
+      s += `<rect x="${r2(Math.min(a[0], b[0]))}" y="${r2(Math.min(a[1], b[1]))}" width="${r2(Math.abs(b[0] - a[0]))}" height="${r2(Math.abs(b[1] - a[1]))}" fill="none" stroke="#2b3442" stroke-width="0.35"/>`;
+    }
+    for (const pt of g.points) {
+      s += line({ x1: pt.x - 1, y1: pt.y, x2: pt.x + 1, y2: pt.y }, 'stroke="#2b3442" stroke-width="0.35" stroke-linecap="round"');
+      s += line({ x1: pt.x, y1: pt.y - 1, x2: pt.x, y2: pt.y + 1 }, 'stroke="#2b3442" stroke-width="0.35" stroke-linecap="round"');
+    }
+    return s + '</g>';
+  }
+
+  function partShapeSvg(p, attrs) {
+    if (p.shape === 'circle') return `<circle cx="${r2(p.wmm / 2)}" cy="${r2(p.hmm / 2)}" r="${r2(p.wmm / 2)}" ${attrs}/>`;
+    const rx = p.shape === 'rounded' ? Math.min(p.radius || 0, p.wmm / 2, p.hmm / 2) : 0;
+    return `<rect x="0" y="0" width="${r2(p.wmm)}" height="${r2(p.hmm)}" rx="${r2(rx)}" ${attrs}/>`;
+  }
+
+  /** 背景跟随零件旋转，并始终裁切在外轮廓内；份的浅色仅用于屏幕预览。 */
+  function partBaseSvg(it, clipId) {
+    const shape = it.ref, p = window.CardGeometry.backgroundFor(shape, it.instanceIndex), W = shape.wmm, H = shape.hmm;
+    const transform = `translate(${r2(it.x)} ${r2(it.y)})` + (it.rotated ? ` translate(${r2(H)} 0) rotate(90)` : '');
+    let s = `<g transform="${transform}">`;
+    s += partShapeSvg(shape, `fill="${p.bgColor || groupTint(shape)}" stroke="none"`);
+    if (p.bgImage) {
+      const box = window.CardGeometry.backgroundBox(p);
+      s += `<defs><clipPath id="${clipId}">${partShapeSvg(shape, '')}</clipPath></defs>`;
+      s += `<image href="${escAttr(p.bgImage)}" x="${r2(box.x)}" y="${r2(box.y)}" width="${r2(box.w)}" height="${r2(box.h)}" clip-path="url(#${clipId})"/>`;
+    }
+    return s + '</g>';
+  }
+
+  function partOutlineSvg(it) {
+    const shape = it.ref, H = shape.hmm;
+    const transform = `translate(${r2(it.x)} ${r2(it.y)})` + (it.rotated ? ` translate(${r2(H)} 0) rotate(90)` : '');
+    return `<g transform="${transform}">${partShapeSvg(shape, 'class="part-outline" fill="none" stroke="#2b3442" stroke-width="0.45" pointer-events="none"')}</g>`;
+  }
+
+  function pageSvg(pg, params, pageIndex) {
     const m = params.margin;
     let s = `<svg viewBox="0 0 ${PAGE_W} ${PAGE_H}" preserveAspectRatio="xMidYMid meet" class="page-svg" xmlns="http://www.w3.org/2000/svg">`;
     s += `<rect x="0" y="0" width="${PAGE_W}" height="${PAGE_H}" fill="#ffffff"/>`;
     s += `<rect x="${m}" y="${m}" width="${PAGE_W - m * 2}" height="${PAGE_H - m * 2}" fill="none" stroke="#d3dbe6" stroke-width="0.3" stroke-dasharray="2 1.6"/>`;
 
-    for (const it of pg.items) {
+    pg.items.forEach((it, itemIndex) => {
       const p = it.ref;
-      const style = `fill="${groupTint(p)}" stroke="#2b3442" stroke-width="0.45"`;
-      if (p.shape === 'circle') {
-        s += `<circle cx="${r2(it.x + it.w / 2)}" cy="${r2(it.y + it.h / 2)}" r="${r2(it.w / 2)}" ${style}/>`;
-      } else if (p.shape === 'rounded') {
-        const rad = Math.min(p.radius || 0, it.w / 2, it.h / 2);
-        s += `<rect x="${r2(it.x)}" y="${r2(it.y)}" width="${r2(it.w)}" height="${r2(it.h)}" rx="${r2(rad)}" ${style}/>`;
-      } else {
-        s += `<rect x="${r2(it.x)}" y="${r2(it.y)}" width="${r2(it.w)}" height="${r2(it.h)}" ${style}/>`;
-      }
-      s += foldLineSvg(it);
-      s += cutSvg(it);
-      // 标号和尺寸都放在零件外侧左上角，同一行排开
-      const lb = params.showPartNo ? partLabel(p) : '';
+      s += `<g class="placed-part" data-part-id="${p.id}" data-instance-index="${it.instanceIndex}" title="点击编辑 ${escAttr(p.name || '零件')}">`;
+      s += partBaseSvg(it, `page-bg-${pageIndex}-${itemIndex}`);
+      s += featureSvg(it, `page-part-${pageIndex}-${itemIndex}`);
+      s += partOutlineSvg(it);
+      // 标号和零件名、尺寸都放在零件外侧左上角，同一行排开
+      const lb = params.showPartNo ? partOutsideLabel(p) : '';
       const dim = params.showLabels ? dimText(p) : '';
       if (lb || dim) {
         let tx = it.x + 0.6;
@@ -651,7 +984,8 @@
         }
         if (dim) s += `<text x="${r2(tx)}" y="${r2(ty)}" font-size="2.6" fill="#7d8794">${dim}</text>`;
       }
-    }
+      s += '</g>';
+    });
 
     const legend = window.CardExport && window.CardExport.legendFor
       ? window.CardExport.legendFor(pg, params) : null;
@@ -703,6 +1037,7 @@
     const list = Array.from(files || []).filter(f => f && f.type && f.type.startsWith('image/'));
     if (!list.length || ocrBusy) return;
     exitSvgMode();
+    const before = beginChange();
     ocrBusy = true;
     const addGroup = currentAddGroup();
     const mech = nextMechNo();
@@ -751,8 +1086,8 @@
           }
         }
       }
-      renderTable();
-      renderPreview();
+      recordHistory(before);
+      afterChange();
       let msg = `识别完成：${found} 处标注 → ${pieces} 个尺寸`;
       if (unparsed) msg += `，${unparsed} 处待补`;
       status.textContent = msg;
@@ -765,6 +1100,20 @@
 
   /* ---------------- 事件绑定 ---------------- */
   function bind() {
+    document.querySelectorAll('.view-tab').forEach(btn => btn.addEventListener('click', () => switchView(btn.dataset.view)));
+    $('#importBtn').addEventListener('click', () => {
+      switchView('list');
+      $('#importCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    $('#undoBtn').addEventListener('click', undo);
+    $('#redoBtn').addEventListener('click', redo);
+    $('#saveProjectBtn').addEventListener('click', saveProjectFile);
+    $('#openProjectBtn').addEventListener('click', () => $('#projectInput').click());
+    $('#projectInput').addEventListener('change', e => {
+      if (e.target.files && e.target.files[0]) openProjectFile(e.target.files[0]);
+      e.target.value = '';
+    });
+
     const dz = $('#dropzone');
     dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
     dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
@@ -801,6 +1150,7 @@
         return;
       }
       // “零件 / 规格 / 数量 / 折痕细节”表格
+      const before = beginChange();
       const tableRows = window.CardParse.parseTable(raw, state.unit);
       if (tableRows) {
         if (state.svgPages.length) state.svgPages = [];
@@ -819,21 +1169,24 @@
 
         for (const r of tableRows) {
           const g = byColor ? ensureGroup((r.color || '').trim() || '未着色') : ensureGroup(target);
-          const wmm = toMm(r.w), hmm = toMm(r.h);
+          const wmm = r.wmm > 0 ? r.wmm : toMm(r.w);
+          const hmm = r.hmm > 0 ? r.hmm : toMm(r.h);
+          const shape = r.shape || 'rect';
           const folds = window.CardParse.parseFolds(r.foldText || '', wmm, hmm, state.unit);
           const cutsSpec = window.CardParse.parseCuts(r.foldText || '', state.unit);
+          const decor = window.CardParse.parseDecor(r.foldText || '', wmm, hmm, state.unit);
           state.parts.push({
-            id: idSeq++, shape: 'rect', wmm, hmm,
+            id: idSeq++, shape, wmm, hmm,
             qty: clamp(Math.round(r.qty || 1), 1, 500),
             radius: 3, thumb: null, raw: r.raw,
-            name: r.name || '', foldText: r.foldText || '', folds, cutsSpec,
+            name: r.name || '', foldText: r.foldText || '', folds, cutsSpec, decor,
             group: g,
             mech, no: ++rowNo,
           });
         }
         $('#manualText').value = '';
-        renderTable();
-        renderPreview();
+        recordHistory(before);
+        afterChange();
         $('#ocrStatus').hidden = false;
         $('#ocrStatus').textContent = byColor
           ? `已添加 ${tableRows.length} 行（机关 ${mech}，${colors.length} 份）`
@@ -865,13 +1218,14 @@
         });
       }
       $('#manualText').value = '';
-      renderTable();
-      renderPreview();
+      recordHistory(before);
+      afterChange();
       $('#ocrStatus').hidden = false;
       $('#ocrStatus').textContent = `已添加 ${rows.length} 行（机关 ${mech}）`;
     });
 
     $('#addRowBtn').addEventListener('click', () => {
+      const before = beginChange();
       const last = state.parts[state.parts.length - 1];
       const mech = last && last.mech ? last.mech : nextMechNo();
       let no = 1;
@@ -883,15 +1237,17 @@
         group: currentAddGroup(),
         mech, no, mechName,
       });
-      renderTable();
-      scheduleRender();
+      state.selectedPartId = idSeq - 1;
+      endChange(before);
     });
 
     $('#mergeBtn').addEventListener('click', () => {
+      const before = beginChange();
       const keep = [];
       const byKey = new Map();
       for (const p of state.parts) {
-        if (!(p.wmm > 0) || !(p.hmm > 0) || p.folds || p.foldText) { keep.push(p); continue; }
+        const hasBackground = !!(p.bgImage || p.bgColor || Object.keys(p.bgInstances || {}).length);
+        if (!(p.wmm > 0) || !(p.hmm > 0) || hasBackground || window.CardGeometry.ensureFeatures(p).length) { keep.push(p); continue; }
         const key = `${p.mech || 0}|${p.group || ''}|${Math.round(p.wmm)}x${Math.round(p.hmm)}|${p.shape}`;
         const hit = byKey.get(key);
         if (hit) hit.qty = Math.min(500, (hit.qty || 0) + (p.qty || 0));
@@ -900,8 +1256,8 @@
       const removed = state.parts.length - keep.length;
       state.parts = keep;
       pruneGroups();
-      renderTable();
-      renderPreview();
+      recordHistory(before);
+      afterChange();
       const status = $('#ocrStatus');
       status.hidden = false;
       status.textContent = removed
@@ -920,10 +1276,13 @@
       const what = state.svgPages.length
         ? `SVG 模板 ${state.svgPages.length} 页`
         : `${total} 行零件（${state.groups.length} 份）`;
-      if (!window.confirm(`清空所有记录？将删除：${what}，不可撤销。`)) return;
+      if (!window.confirm(`清空所有记录？将删除：${what}。误操作可立即点“撤销”恢复。`)) return;
       clearAllRecords();
     });
 
+    $('#mechBar').addEventListener('focusin', e => {
+      if (e.target.matches('input[data-mech]') && !editSnapshots.has(e.target)) editSnapshots.set(e.target, beginChange());
+    });
     $('#mechBar').addEventListener('input', e => {
       const input = e.target.closest('input[data-mech]');
       if (!input) return;
@@ -941,17 +1300,26 @@
         }
       });
       scheduleRender();
+      scheduleSave();
+      if (editorApi) editorApi.refresh();
     });
-
+    $('#mechBar').addEventListener('change', e => {
+      const input = e.target.closest('input[data-mech]');
+      if (!input) return;
+      recordHistory(editSnapshots.get(input));
+      editSnapshots.delete(input);
+      updateHistoryButtons();
+    });
     $('#groupBar').addEventListener('click', e => {
       const btn = e.target.closest('button[data-group]');
       if (!btn) return;
       const g = btn.dataset.group;
+      const before = beginChange();
       const n = state.parts.filter(p => p.group === g).length;
       state.parts = state.parts.filter(p => p.group !== g);
       state.groups = state.groups.filter(x => x !== g);
-      renderTable();
-      renderPreview();
+      recordHistory(before);
+      afterChange();
       const status = $('#ocrStatus');
       status.hidden = false;
       status.textContent = n
@@ -962,15 +1330,17 @@
     document.querySelectorAll('input[name="unit"]').forEach(radio => {
       radio.addEventListener('change', () => {
         if (!radio.checked) return;
+        const before = beginChange();
         state.unit = radio.value;
-        renderTable();
-        scheduleRender();
+        recordHistory(before);
+        afterChange();
       });
     });
 
     ['#marginInput', '#gapInput', '#rotateInput', '#labelInput', '#partNoInput', '#infoInput', '#listInput'].forEach(sel => {
-      $(sel).addEventListener('input', scheduleRender);
-      $(sel).addEventListener('change', scheduleRender);
+      const changed = () => { scheduleRender(); scheduleSave(); };
+      $(sel).addEventListener('input', changed);
+      $(sel).addEventListener('change', changed);
     });
 
     $('#svgExitBtn').addEventListener('click', () => {
@@ -980,6 +1350,12 @@
     });
 
     $('#pages').addEventListener('click', e => {
+      const placed = e.target.closest('.placed-part[data-part-id]');
+      if (placed) {
+        if (editorApi) editorApi.selectBackgroundInstance(Number(placed.dataset.instanceIndex) || 0);
+        selectPart(Number(placed.dataset.partId));
+        return;
+      }
       const card = e.target.closest('.page-card');
       if (!card) return;
       const node = card.querySelector('svg, .svg-frame img, img');
@@ -990,6 +1366,20 @@
     $('#lightbox').addEventListener('click', e => { if (e.target.id === 'lightbox') closeLightbox(); });
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape' && !$('#lightbox').hidden) closeLightbox();
+      if (e.isComposing) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod || e.altKey) return;
+      const key = e.key.toLowerCase();
+      const isUndo = key === 'z' && !e.shiftKey;
+      const isRedo = key === 'y' || (key === 'z' && e.shiftKey);
+      if (!isUndo && !isRedo) return;
+      e.preventDefault();
+      const active = document.activeElement;
+      if (active && /INPUT|TEXTAREA|SELECT/.test(active.tagName)) {
+        if (active.tagName !== 'SELECT') active.dispatchEvent(new Event('change', { bubbles: true }));
+        if (active.blur) active.blur();
+      }
+      if (isUndo) undo(); else redo();
     });
 
     $('#pdfBtn').addEventListener('click', async () => {
@@ -1002,8 +1392,11 @@
           status.textContent = 'PDF 已生成。';
           return;
         }
-        if (!layoutCache) return;
-        window.CardExport.exportPdf(layoutCache.result, {
+        layoutCache = computeLayout();
+        if (!layoutCache.result.pages.length) return;
+        status.hidden = false;
+        status.textContent = '正在导出…';
+        await window.CardExport.exportPdf(layoutCache.result, {
           pageW: PAGE_W, pageH: PAGE_H,
           margin: layoutCache.params.margin,
           showLabels: layoutCache.params.showLabels,
@@ -1013,6 +1406,8 @@
           parts: state.parts,
           unit: state.unit,
         });
+        status.hidden = false;
+        status.textContent = 'PDF 已生成。';
       } catch (err) {
         status.hidden = false;
         status.textContent = '生成 PDF 失败：' + (err && err.message ? err.message : err);
@@ -1021,7 +1416,31 @@
   }
 
   /* ---------------- 初始化 ---------------- */
+  loadLocal();
   renderTable();
   bind();
+  editorApi = {
+    refresh: () => window.CardEditor.refresh(),
+    getParts: () => state.parts,
+    getSelectedPart: () => partById(state.selectedPartId),
+    getUnit: () => state.unit,
+    getGroups: () => state.groups.slice(),
+    getColorGroups: () => GROUP_TINTS.map(([key, color]) => ({ name: key + '色', color })),
+    getView: () => state.view,
+    groupTint,
+    selectPart,
+    createPart,
+    duplicatePart,
+    deletePart,
+    previewLayout: () => switchView('layout'),
+    updatePart,
+    beginChange,
+    endChange: before => endChange(before),
+    transientChange: () => { scheduleRender(); },
+    selectBackgroundInstance: index => window.CardEditor.selectBackgroundInstance(index),
+  };
+  window.CardEditor.init(editorApi);
+  ensureBackgroundMetadata();
   renderPreview();
+  switchView(state.view);
 })();

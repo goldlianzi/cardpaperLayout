@@ -2,7 +2,16 @@
 (function () {
   'use strict';
   const $ = (s, r = document) => r.querySelector(s);
-  const PAGE_W = 210, PAGE_H = 297;
+  const PAPER_SIZES = {
+    a3: { name: 'A3', w: 297, h: 420 },
+    a4: { name: 'A4', w: 210, h: 297 },
+    a5: { name: 'A5', w: 148, h: 210 },
+    a6: { name: 'A6', w: 105, h: 148 },
+    b4: { name: 'B4', w: 250, h: 353 },
+    b5: { name: 'B5', w: 176, h: 250 },
+    letter: { name: 'Letter', w: 215.9, h: 279.4 },
+    legal: { name: 'Legal', w: 215.9, h: 355.6 },
+  };
 
   const state = {
     unit: 'cm',
@@ -17,6 +26,8 @@
   let layoutCache = null;
   let previewTimer = null;
   let ocrBusy = false;
+  let pngBusy = false;
+  let pngUrls = [];
   let editorApi = null;
   const history = { past: [], future: [] };
   const STORAGE_KEY = 'cardpaper-a4-project-v1';
@@ -36,17 +47,25 @@
   /* ---------------- 项目、历史与本机保存 ---------------- */
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
   function snapshot() {
-    return copy({ unit: state.unit, parts: state.parts, groups: state.groups, svgPages: state.svgPages });
+    return copy({ unit: state.unit, parts: state.parts, groups: state.groups, svgPages: state.svgPages, params: readParams() });
   }
   function normalizeBackgroundFields(bg) {
     bg.bgColor = /^#[0-9a-f]{6}$/i.test(bg.bgColor || '') ? bg.bgColor : '';
     bg.bgImage = /^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(bg.bgImage || '') ? bg.bgImage : '';
     bg.bgFit = bg.bgFit === 'contain' ? 'contain' : 'cover';
     bg.bgScale = window.CardGeometry.clampBgScale(bg.bgScale);
+    bg.bgRotate = window.CardGeometry.normalizeBgRotation(bg.bgRotate);
+    bg.bgFlipH = !!bg.bgFlipH;
+    bg.bgFlipV = !!bg.bgFlipV;
+    bg.bgBrightness = clamp(Math.round(Number(bg.bgBrightness) || 0), -50, 50);
+    bg.bgContrast = clamp(Math.round(Number(bg.bgContrast) || 0), -50, 50);
+    bg.bgGray = !!bg.bgGray;
     bg.bgImageW = Number(bg.bgImageW) > 0 ? Number(bg.bgImageW) : 0;
     bg.bgImageH = Number(bg.bgImageH) > 0 ? Number(bg.bgImageH) : 0;
     bg.bgX = Number(bg.bgX) || 0;
     bg.bgY = Number(bg.bgY) || 0;
+    const crop = window.CardGeometry.normalizeBgCrop(bg.bgCrop);
+    if (crop) bg.bgCrop = crop; else delete bg.bgCrop;
   }
   function clampBackgroundFields(p, bg) {
     if (!bg.bgImage) return;
@@ -61,6 +80,7 @@
       p.id = Number(p.id) || (++maxId);
       if (p.id > maxId) maxId = p.id;
       p.qty = clamp(Math.round(Number(p.qty) || 0), 0, 500);
+      p.bgSelected = clamp(Math.round(Number(p.bgSelected) || 0), 0, Math.max(0, p.qty - 1));
       p.wmm = Number(p.wmm) || 0;
       p.hmm = Number(p.hmm) || 0;
       if (p.shape === 'circle') p.hmm = p.wmm;
@@ -162,16 +182,32 @@
     normalizeParts();
     document.querySelectorAll('input[name="unit"]').forEach(r => { r.checked = r.value === state.unit; });
     if (data.params) {
+      const paper = PAPER_SIZES[data.params.paperSize] || PAPER_SIZES.a4;
+      $('#paperSizeInput').value = data.params.paperSize === 'custom' ? 'custom' : (data.params.paperSize in PAPER_SIZES ? data.params.paperSize : 'a4');
+      $('#pageWInput').value = data.params.pageW > 0 ? data.params.pageW : paper.w;
+      $('#pageHInput').value = data.params.pageH > 0 ? data.params.pageH : paper.h;
       const map = { margin: '#marginInput', gap: '#gapInput' };
       for (const key of Object.keys(map)) if (data.params[key] != null) $(map[key]).value = data.params[key];
       const checks = { allowRotate: '#rotateInput', showLabels: '#labelInput', showPartNo: '#partNoInput', showInfo: '#infoInput', showList: '#listInput' };
       for (const key of Object.keys(checks)) if (data.params[key] != null) $(checks[key]).checked = !!data.params[key];
+    } else {
+      $('#paperSizeInput').value = 'a4';
+      $('#pageWInput').value = PAPER_SIZES.a4.w;
+      $('#pageHInput').value = PAPER_SIZES.a4.h;
     }
+    syncPaperInputs();
   }
   function restoreKeepSelection(data) {
     const selected = state.selectedPartId;
+    const current = partById(selected);
+    const selectedBg = current ? Number(current.bgSelected) || 0 : null;
     restoreData(data);
-    if (partById(selected)) state.selectedPartId = selected;
+    const kept = partById(selected);
+    if (kept) {
+      state.selectedPartId = selected;
+      // 所选块和所选零件一样属于当前操作位置，撤销/重做时保留，不跟着历史跳回旧编号。
+      if (selectedBg != null) kept.bgSelected = clamp(Math.round(selectedBg), 0, Math.max(0, (kept.qty || 1) - 1));
+    }
   }
   function undo() {
     if (!history.past.length) return;
@@ -374,7 +410,7 @@
       body.innerHTML = state.svgPages.length
         ? '<tr class="empty-row"><td colspan="10">当前是 SVG 模板模式：右侧按代码原样 1:1 输出，不需要零件表。要回到自动排版，点下方“退出 SVG 模板”。</td></tr>'
         : '<tr class="empty-row"><td colspan="10">还没有零件，上传图片或粘贴文字清单开始。</td></tr>';
-      $('#partCount').textContent = state.svgPages.length ? `（SVG 模板 ${state.svgPages.length} 页）` : '';
+      $('#partCount').textContent = state.svgPages.length ? `${state.svgPages.length} 页` : '';
       renderGroupBar();
       updateHint();
       return;
@@ -400,7 +436,7 @@
         `<td><input class="num" data-field="qty" type="number" min="0" step="1" value="${p.qty}"></td>` +
         `<td><select data-field="group" title="调整这个零件属于哪一份">${groupOptions(p.group || '第 1 份')}</select></td>` +
         `<td><input class="num" data-field="radius" type="number" min="0" step="0.5" value="${fmtNum(p.radius || 0)}" ${p.shape !== 'rounded' ? 'disabled' : ''}></td>` +
-        `<td class="row-actions"><button class="icon-btn" data-action="edit" title="在画布里编辑">编辑</button><button class="icon-btn" data-action="del" title="删除此行">✕</button></td>`;
+        `<td class="row-actions"><button type="button" class="icon-btn edit" data-action="edit" title="在画布里编辑" aria-label="在画布里编辑"><svg class="ico"><use href="#i-edit"/></svg></button><button type="button" class="icon-btn del" data-action="del" title="删除此行" aria-label="删除此行"><svg class="ico"><use href="#i-trash"/></svg></button></td>`;
       tr.querySelector('select').value = p.shape;
       body.appendChild(tr);
     }
@@ -410,13 +446,7 @@
 
   function updateCount() {
     const total = state.parts.reduce((s, p) => s + (p.qty || 0), 0);
-    const groups = new Set(state.parts.map(p => p.group).filter(Boolean));
-    const mechs = new Set(state.parts.map(p => p.mech).filter(Boolean));
-    $('#partCount').textContent = state.parts.length
-      ? `（${state.parts.length} 种 / 共 ${total} 块` +
-        (mechs.size > 1 ? ` / ${mechs.size} 个机关` : '') +
-        (groups.size > 1 ? ` / ${groups.size} 份` : '') + '）'
-      : '';
+    $('#partCount').textContent = state.parts.length ? `${state.parts.length} 种 · ${total} 块` : '';
     renderGroupBar();
     renderMechBar();
   }
@@ -514,9 +544,31 @@
     return measureCtx.measureText(String(text || '')).width * fontMm / 100;
   }
 
+  /** 删除提示：明确列出会删掉哪些块，以及是否包含已单独设置背景的块。 */
+  function backgroundRemovalNotice(plan, kind) {
+    const list = indices => indices.map(i => `第 ${i + 1} 块`).join('、');
+    if (kind === 'block') {
+      const index = plan.removed[0];
+      const custom = plan.customRemoved.includes(index);
+      return `删除第 ${index + 1} 块${custom ? '（已单独设置背景）' : ''}？数量将从 ${plan.fromQty} 减为 ${plan.toQty}，后面的块依次前移。误操作可撤销，确定继续？`;
+    }
+    return `数量将从 ${plan.fromQty} 减为 ${plan.toQty}，按当前所选位置会删除${list(plan.removedSorted)}；其中${list(plan.customRemoved)}已单独设置背景，后面的块会依次前移。误操作可撤销，确定继续？`;
+  }
+  function confirmBackgroundRemoval(plan, kind) {
+    if (kind !== 'block' && !plan.customRemoved.length) return true;
+    return window.confirm(backgroundRemovalNotice(plan, kind));
+  }
+
   partsBody().addEventListener('focusin', e => {
     const control = e.target.closest('[data-field]');
-    if (control && !editSnapshots.has(control)) editSnapshots.set(control, beginChange());
+    if (!control) return;
+    if (!editSnapshots.has(control)) {
+      editSnapshots.set(control, beginChange());
+      if (control.dataset.field === 'qty') {
+        const p = partById(Number(control.closest('tr').dataset.id));
+        if (p) control.dataset.startQty = String(p.qty);
+      }
+    }
   });
 
   partsBody().addEventListener('input', e => {
@@ -526,6 +578,11 @@
     const p = partById(Number(tr.dataset.id));
     if (!p) return;
     const field = input.dataset.field;
+    // 数量是边输入边预览的；在第一次 input 改值前保存原始快照和起始数量，change 时据此按所选块删除。
+    if (field === 'qty' && !editSnapshots.has(input)) {
+      editSnapshots.set(input, beginChange());
+      if (input.dataset.startQty == null) input.dataset.startQty = String(p.qty);
+    }
     if (field === 'name') {
       p.name = input.value;
       state.selectedPartId = p.id;
@@ -571,6 +628,30 @@
       }
       return;
     }
+    if (control && control.dataset.field === 'qty') {
+      const tr = control.closest('tr');
+      const p = partById(Number(tr.dataset.id));
+      if (!p) return;
+      const prior = before && Array.isArray(before.parts)
+        ? before.parts.find(x => Number(x.id) === p.id) : null;
+      const savedStart = Number(control.dataset.startQty);
+      const fromQty = prior ? clamp(Math.round(Number(prior.qty) || 0), 0, 500)
+        : (Number.isFinite(savedStart) ? clamp(Math.round(savedStart), 0, 500) : p.qty);
+      const toQty = clamp(Math.round(Number(control.value) || 0), 0, 500);
+      delete control.dataset.startQty;
+      const plan = window.CardGeometry.planQuantityBackgrounds(p, fromQty, toQty, p.bgSelected);
+      if (!confirmBackgroundRemoval(plan, 'quantity')) {
+        p.qty = fromQty;
+        control.value = String(fromQty);
+        afterChange();
+        return;
+      }
+      window.CardGeometry.applyQuantityBackgrounds(p, fromQty, toQty, p.bgSelected, plan);
+      control.value = String(toQty);
+      recordHistory(before);
+      afterChange({ table: false });
+      return;
+    }
     const groupSel = e.target.closest('select[data-field="group"]');
     if (groupSel) {
       const tr = groupSel.closest('tr');
@@ -613,9 +694,21 @@
   });
 
   /* ---------------- 排版计算 ---------------- */
+  function syncPaperInputs() {
+    const custom = $('#paperSizeInput').value === 'custom';
+    $('#pageWInput').readOnly = !custom;
+    $('#pageHInput').readOnly = !custom;
+  }
   function readParams() {
+    const paperSize = $('#paperSizeInput').value;
+    const preset = PAPER_SIZES[paperSize] || PAPER_SIZES.a4;
+    const pageW = clamp(parseFloat($('#pageWInput').value) || preset.w, 50, 1000);
+    const pageH = clamp(parseFloat($('#pageHInput').value) || preset.h, 50, 1000);
     return {
-      margin: clamp(parseFloat($('#marginInput').value) || 10, 4, 30),
+      paperSize: paperSize === 'custom' ? 'custom' : (PAPER_SIZES[paperSize] ? paperSize : 'a4'),
+      paperName: paperSize === 'custom' ? '自定义' : preset.name,
+      pageW, pageH,
+      margin: clamp(parseFloat($('#marginInput').value) || 10, 4, Math.max(4, Math.min(30, (Math.min(pageW, pageH) - 10) / 2))),
       gap: clamp(parseFloat($('#gapInput').value) || 0, 0, 20),
       allowRotate: $('#rotateInput').checked,
       showLabels: $('#labelInput').checked,
@@ -625,11 +718,14 @@
       unit: state.unit,
     };
   }
+  function paperFilePrefix(params) {
+    return '卡纸' + (params.paperName || 'A4');
+  }
 
   function computeLayout() {
     const params = readParams();
     const opts = {
-      pageW: PAGE_W, pageH: PAGE_H,
+      pageW: params.pageW, pageH: params.pageH,
       margin: params.margin, gap: params.gap, allowRotate: params.allowRotate,
     };
 
@@ -661,7 +757,7 @@
     return {
       result: {
         pages, oversized,
-        usable: { w: PAGE_W - params.margin * 2, h: PAGE_H - params.margin * 2 },
+        usable: { w: params.pageW - params.margin * 2, h: params.pageH - params.margin * 2 },
         margin: params.margin, gap: params.gap,
       },
       params,
@@ -684,8 +780,10 @@
     const warn = $('#warnings');
     const pagesEl = $('#pages');
 
+    $('#pageCountBadge').textContent = '';
+    $('#layoutTitle').textContent = `${params.paperName} 自动排版 · ${fmtNum(params.pageW)}×${fmtNum(params.pageH)} mm`;
+    stats.innerHTML = `<span class="stat-pill">纸张 <b>${params.paperName}</b></span>`;
     if (!result.pages.length) {
-      stats.innerHTML = '';
       pagesEl.innerHTML = '<p class="empty">先添加零件，这里会显示排版预览。</p>';
     } else {
       const pieceTotal = result.pages.reduce((s, pg) => s + pg.items.length, 0);
@@ -694,7 +792,7 @@
         const util = Math.round(pg.area / pg.usableArea * 100);
         return `<span class="stat-pill">第${i + 1}页 <b>${util}%</b></span>`;
       }).join('');
-      stats.innerHTML =
+      stats.innerHTML +=
         `<span class="stat-pill">共 <b>${pieceTotal}</b> 块</span>` +
         `<span class="stat-pill">共 <b>${result.pages.length}</b> 页</span>` +
         (groupCount > 1 ? `<span class="stat-pill">共 <b>${groupCount}</b> 份</span>` : '') + pills;
@@ -703,7 +801,7 @@
       result.pages.forEach((pg, i) => {
         const card = document.createElement('div');
         card.className = 'page-card';
-        card.dataset.ar = String(PAGE_W / PAGE_H);
+        card.dataset.ar = String(params.pageW / params.pageH);
         const head = `第 ${i + 1} 页` + (groupCount > 1 && pg.group ? ` · ${pg.group}` : '');
         card.dataset.title = head + ' · 点击放大';
         card.title = '点击放大';
@@ -713,11 +811,11 @@
 
       // 末尾的零件清单页（按机关分组，含全部零件）
       const listPages = params.showList && window.CardExport && window.CardExport.buildListPages
-        ? window.CardExport.buildListPages(state.parts, { unit: state.unit }) : [];
+        ? window.CardExport.buildListPages(state.parts, { unit: state.unit, pageW: params.pageW, pageH: params.pageH }) : [];
       listPages.forEach((lp, i) => {
         const card = document.createElement('div');
         card.className = 'page-card';
-        card.dataset.ar = String(PAGE_W / PAGE_H);
+        card.dataset.ar = String(params.pageW / params.pageH);
         const head = `零件清单 ${i + 1}/${listPages.length}`;
         card.dataset.title = head + ' · 点击放大';
         card.title = '点击放大';
@@ -727,6 +825,7 @@
       if (listPages.length) {
         stats.innerHTML += `<span class="stat-pill">清单 <b>${listPages.length}</b> 页</span>`;
       }
+      $('#pageCountBadge').textContent = `${result.pages.length + listPages.length} 页`;
     }
 
     // 警告：超尺寸 / 无效尺寸
@@ -742,15 +841,16 @@
         const p = partById(id);
         if (!p) continue;
         const where = p.group ? `「${p.group}」里 ` : '';
-        msgs.push(`${where}「${fmtNum(p.wmm)}×${fmtNum(p.hmm)} ${unitLabel()}」有 ${count} 块超出 A4 可排区域，未排入。`);
+        msgs.push(`${where}「${fmtNum(p.wmm)}×${fmtNum(p.hmm)} ${unitLabel()}」有 ${count} 块超出 ${params.paperName} 可排区域，未排入。`);
       }
     }
     const invalid = state.parts.filter(p => p.qty > 0 && (!(p.wmm > 0) || !(p.hmm > 0)));
     if (invalid.length) msgs.push(`有 ${invalid.length} 个零件尺寸无效（宽/高需大于 0）。`);
     warn.innerHTML = msgs.map(m => `<p>${m}</p>`).join('');
 
-    const canExport = !!(result.pages.length && window.CardExport && window.jspdf);
-    $('#pdfBtn').disabled = !canExport;
+    const exp = window.CardExport;
+    $('#pdfBtn').disabled = !(result.pages.length && exp && window.jspdf);
+    $('#pngBtn').disabled = !(result.pages.length && exp && exp.buildPngPages);
   }
 
   function dimText(p) {
@@ -774,6 +874,9 @@
   function renderSvgPreview() {
     layoutCache = null;
     const pages = state.svgPages;
+    const params = readParams();
+    $('#layoutTitle').textContent = `SVG 模板 · 当前纸张 ${params.paperName} ${fmtNum(params.pageW)}×${fmtNum(params.pageH)} mm`;
+    $('#pageCountBadge').textContent = pages.length ? `${pages.length} 页` : '';
     const stats = $('#stats');
     const warn = $('#warnings');
     const pagesEl = $('#pages');
@@ -784,8 +887,8 @@
 
     const msgs = [];
     pages.forEach((pg, i) => {
-      if (pg.wmm > PAGE_W + 0.2 || pg.hmm > PAGE_H + 0.2) {
-        msgs.push(`第 ${i + 1} 页是 ${pg.wmm}×${pg.hmm} mm，超出 A4（210×297 mm），超出部分打印时会被裁掉。`);
+      if (pg.wmm > params.pageW + 0.2 || pg.hmm > params.pageH + 0.2) {
+        msgs.push(`第 ${i + 1} 页是 ${pg.wmm}×${pg.hmm} mm，超出当前纸张 ${params.paperName}（${fmtNum(params.pageW)}×${fmtNum(params.pageH)} mm）。导出 PDF 会保留模板原尺寸；若按当前纸张打印，超出部分会被裁掉。`);
       }
     });
     warn.innerHTML = msgs.map(m => `<p>${m}</p>`).join('');
@@ -797,16 +900,18 @@
       card.dataset.ar = String(pg.wmm / pg.hmm);
       card.dataset.title = `第 ${i + 1} 页 · ${pg.wmm}×${pg.hmm} mm · 点击放大`;
       card.title = '点击放大';
-      const w = Math.min(100, pg.wmm / PAGE_W * 100).toFixed(2);
-      const h = Math.min(100, pg.hmm / PAGE_H * 100).toFixed(2);
+      const w = Math.min(100, pg.wmm / params.pageW * 100).toFixed(2);
+      const h = Math.min(100, pg.hmm / params.pageH * 100).toFixed(2);
       card.innerHTML =
         `<div class="page-head">第 ${i + 1} 页 · ${pg.wmm}×${pg.hmm} mm</div>` +
-        `<div class="svg-frame"><img src="${window.CardSvgTemplate.dataUrl(pg.svg)}" ` +
+        `<div class="svg-frame" style="padding-top:${(params.pageH / params.pageW * 100).toFixed(3)}%"><img src="${window.CardSvgTemplate.dataUrl(pg.svg)}" ` +
         `alt="SVG 模板第 ${i + 1} 页" style="width:${w}%;height:${h}%"></div>`;
       pagesEl.appendChild(card);
     });
 
-    $('#pdfBtn').disabled = !(window.CardExport && window.jspdf && pages.length);
+    const exp = window.CardExport;
+    $('#pdfBtn').disabled = !(exp && window.jspdf && pages.length);
+    $('#pngBtn').disabled = !(exp && exp.buildPngPages && pages.length);
   }
 
   function enterSvgMode(pages) {
@@ -856,8 +961,10 @@
     stage.appendChild(clone);
     const vw = Math.min(window.innerWidth * 0.94, 1500);
     const vh = window.innerHeight * 0.86;
-    let w = vw, h = w / (ar > 0 ? ar : PAGE_W / PAGE_H);
-    if (h > vh) { h = vh; w = h * (ar > 0 ? ar : PAGE_W / PAGE_H); }
+    const paper = readParams();
+    const fallbackAr = paper.pageW / paper.pageH;
+    let w = vw, h = w / (ar > 0 ? ar : fallbackAr);
+    if (h > vh) { h = vh; w = h * (ar > 0 ? ar : fallbackAr); }
     stage.style.width = Math.round(w) + 'px';
     stage.style.height = Math.round(h) + 'px';
     $('#lbTitle').textContent = title || '';
@@ -869,6 +976,58 @@
     $('#lightbox').hidden = true;
     $('#lbStage').innerHTML = '';
     document.body.style.overflow = '';
+  }
+
+  /* ---------------- PNG 导出弹窗 ---------------- */
+  function revokePngUrls() {
+    pngUrls.forEach(url => URL.revokeObjectURL(url));
+    pngUrls = [];
+  }
+
+  function closePngModal() {
+    $('#pngModal').hidden = true;
+    $('#pngList').innerHTML = '';
+    revokePngUrls();
+    if ($('#lightbox').hidden) document.body.style.overflow = '';
+  }
+
+  function openPngModal(built) {
+    revokePngUrls();
+    const list = $('#pngList');
+    list.innerHTML = '';
+    built.pages.forEach((pg, i) => {
+      const url = URL.createObjectURL(pg.blob);
+      pngUrls.push(url);
+      const name = escAttr(pg.fileName);
+      const item = document.createElement('div');
+      item.className = 'png-page';
+      item.innerHTML =
+        `<a class="png-preview" href="${url}" download="${name}" title="点击保存第 ${i + 1} 页 PNG">` +
+        `<img src="${url}" alt="第 ${i + 1} 页 PNG 预览" loading="lazy"></a>` +
+        `<div class="png-page-foot"><span>第 ${i + 1} 页 · ${pg.width}×${pg.height} px</span>` +
+        `<a class="btn small primary png-save" href="${url}" download="${name}">保存 PNG</a></div>`;
+      list.appendChild(item);
+    });
+    const first = built.pages[0];
+    $('#pngModalTitle').textContent = `PNG 已生成（共 ${built.pages.length} 页）`;
+    $('#pngModalNote').textContent =
+      `白底 PNG：${first.width}×${first.height} px · ${first.dpi}dpi。点图片或“保存 PNG”下载；` +
+      `手机上也可长按图片存到相册，打印时选“无边距 / 满幅”。`;
+    const saveAll = $('#pngSaveAll');
+    saveAll.hidden = built.pages.length < 2;
+    saveAll.textContent = `保存全部（${built.pages.length} 页）`;
+    $('#pngModal').hidden = false;
+    document.body.style.overflow = 'hidden';
+  }
+
+  function saveAllPng() {
+    const links = Array.from($('#pngList').querySelectorAll('a.png-save'));
+    if (!links.length) return;
+    links.forEach((a, i) => setTimeout(() => a.click(), i * 180));
+    if (links.length > 1) {
+      $('#pngModalNote').textContent =
+        '已逐页开始保存。若浏览器拦截多页下载，请允许“下载多个文件”，或逐页点“保存 PNG”。';
+    }
   }
 
   /* 份的颜色只用于预览区分纸张，PDF 不印底色 */
@@ -900,7 +1059,7 @@
     for (const ln of g.folds) s += line(ln, 'stroke="#5a6473" stroke-width="0.3" stroke-dasharray="2.2 1.8" fill="none"');
     if (g.holes.length) {
       const transform = `translate(${r2(it.x)} ${r2(it.y)})` + (it.rotated ? ` translate(${r2(H)} 0) rotate(90)` : '');
-      s += `<defs><clipPath id="${clipId}"><g transform="${transform}">${partShapeSvg(p, '')}</g></clipPath></defs>` +
+      s += `<defs><clipPath id="${clipId}">${partShapeSvg(p, `transform="${transform}"`)}</clipPath></defs>` +
         `<g clip-path="url(#${clipId})">`;
       for (const h of g.holes) {
         if (h.shape === 'circle') {
@@ -947,9 +1106,8 @@
     let s = `<g transform="${transform}">`;
     s += partShapeSvg(shape, `fill="${p.bgColor || groupTint(shape)}" stroke="none"`);
     if (p.bgImage) {
-      const box = window.CardGeometry.backgroundBox(p);
       s += `<defs><clipPath id="${clipId}">${partShapeSvg(shape, '')}</clipPath></defs>`;
-      s += `<image href="${escAttr(p.bgImage)}" x="${r2(box.x)}" y="${r2(box.y)}" width="${r2(box.w)}" height="${r2(box.h)}" clip-path="url(#${clipId})"/>`;
+      s += `<g clip-path="url(#${clipId})">${window.CardGeometry.backgroundImageSvg(p, '')}</g>`;
     }
     return s + '</g>';
   }
@@ -961,10 +1119,10 @@
   }
 
   function pageSvg(pg, params, pageIndex) {
-    const m = params.margin;
-    let s = `<svg viewBox="0 0 ${PAGE_W} ${PAGE_H}" preserveAspectRatio="xMidYMid meet" class="page-svg" xmlns="http://www.w3.org/2000/svg">`;
-    s += `<rect x="0" y="0" width="${PAGE_W}" height="${PAGE_H}" fill="#ffffff"/>`;
-    s += `<rect x="${m}" y="${m}" width="${PAGE_W - m * 2}" height="${PAGE_H - m * 2}" fill="none" stroke="#d3dbe6" stroke-width="0.3" stroke-dasharray="2 1.6"/>`;
+    const m = params.margin, pageW = params.pageW, pageH = params.pageH;
+    let s = `<svg viewBox="0 0 ${pageW} ${pageH}" preserveAspectRatio="xMidYMid meet" class="page-svg" font-family="Microsoft YaHei, PingFang SC, Hiragino Sans GB, Noto Sans SC, sans-serif" xmlns="http://www.w3.org/2000/svg">`;
+    s += `<rect x="0" y="0" width="${pageW}" height="${pageH}" fill="#ffffff"/>`;
+    s += `<rect x="${m}" y="${m}" width="${pageW - m * 2}" height="${pageH - m * 2}" fill="none" stroke="#d3dbe6" stroke-width="0.3" stroke-dasharray="2 1.6"/>`;
 
     pg.items.forEach((it, itemIndex) => {
       const p = it.ref;
@@ -999,36 +1157,55 @@
       s += `</g>`;
     }
 
-    s += rulerSvg(m);
+    s += rulerSvg(m, pageW, pageH);
     s += '</svg>';
     return s;
   }
 
   function listPageSvg(lp) {
-    let s = `<svg viewBox="0 0 ${PAGE_W} ${PAGE_H}" preserveAspectRatio="xMidYMid meet" class="page-svg" xmlns="http://www.w3.org/2000/svg">`;
-    s += `<rect x="0" y="0" width="${PAGE_W}" height="${PAGE_H}" fill="#ffffff"/>`;
+    const pageW = lp.wmm || 210, pageH = lp.hmm || 297;
+    const scale = Math.min(pageW / 210, pageH / 297);
+    const ox = (pageW - 210 * scale) / 2, oy = (pageH - 297 * scale) / 2;
+    let s = `<svg viewBox="0 0 ${pageW} ${pageH}" preserveAspectRatio="xMidYMid meet" class="page-svg" font-family="Microsoft YaHei, PingFang SC, Hiragino Sans GB, Noto Sans SC, sans-serif" xmlns="http://www.w3.org/2000/svg">`;
+    s += `<rect x="0" y="0" width="${pageW}" height="${pageH}" fill="#ffffff"/>`;
+    s += `<g transform="translate(${r2(ox)} ${r2(oy)}) scale(${scale.toFixed(5)})">`;
     const ff = ' font-family="Microsoft YaHei, PingFang SC, Hiragino Sans GB, Noto Sans SC, sans-serif"';
     for (const ln of lp.lines) {
       s += `<text x="${r2(ln.x)}" y="${r2(ln.y)}" font-size="${ln.size}"` +
         (ln.bold ? ' font-weight="600"' : '') + ff +
         ` fill="${ln.color || '#3f4a5a'}">${escAttr(ln.text)}</text>`;
     }
-    s += '</svg>';
+    s += '</g></svg>';
     return s;
   }
 
-  function rulerSvg(m) {
-    const y = PAGE_H - m / 2;
-    let s = `<line x1="${m}" y1="${r2(y)}" x2="${m + 100}" y2="${r2(y)}" stroke="#333" stroke-width="0.25"/>`;
+  /** PNG 导出用：按当前排版参数生成全部页面（含末尾零件清单页）。 */
+  function layoutPageSvgs(layout, params) {
+    const pages = layout.pages.map((pg, i) => ({
+      svg: pageSvg(pg, params, i), wmm: params.pageW, hmm: params.pageH,
+    }));
+    if (params.showList && window.CardExport && window.CardExport.buildListPages) {
+      window.CardExport.buildListPages(state.parts, { unit: state.unit, pageW: params.pageW, pageH: params.pageH }).forEach(lp => {
+        pages.push({ svg: listPageSvg(lp), wmm: params.pageW, hmm: params.pageH });
+      });
+    }
+    return pages;
+  }
+
+  function rulerSvg(m, pageW, pageH) {
+    const y = pageH - m / 2;
+    const length = pageW - m * 2 >= 150 ? 100 : (pageW - m * 2 >= 90 ? 50 : 20);
+    const step = length / 10;
+    let s = `<line x1="${m}" y1="${r2(y)}" x2="${m + length}" y2="${r2(y)}" stroke="#333" stroke-width="0.25"/>`;
     for (let i = 0; i <= 10; i++) {
-      const xx = m + i * 10;
+      const xx = m + i * step;
       const len = i % 5 === 0 ? 2.2 : 1.4;
       s += `<line x1="${r2(xx)}" y1="${r2(y)}" x2="${r2(xx)}" y2="${r2(y + len)}" stroke="#333" stroke-width="0.2"/>`;
     }
     s += `<text x="${m}" y="${r2(y - 1)}" font-size="3" fill="#555">0</text>`;
-    s += `<text x="${m + 50}" y="${r2(y - 1)}" font-size="3" text-anchor="middle" fill="#555">50</text>`;
-    s += `<text x="${m + 100}" y="${r2(y - 1)}" font-size="3" text-anchor="end" fill="#555">100 mm</text>`;
-    s += `<text x="${PAGE_W - m}" y="${r2(y + 2.6)}" font-size="2.6" text-anchor="end" fill="#8a93a0">打印请选 100% 实际大小</text>`;
+    s += `<text x="${m + length / 2}" y="${r2(y - 1)}" font-size="3" text-anchor="middle" fill="#555">${length / 2}</text>`;
+    s += `<text x="${m + length}" y="${r2(y - 1)}" font-size="3" text-anchor="end" fill="#555">${length} mm</text>`;
+    s += `<text x="${pageW - m}" y="${r2(y + 2.6)}" font-size="2.6" text-anchor="end" fill="#8a93a0">打印请选 100% 实际大小</text>`;
     return s;
   }
 
@@ -1123,6 +1300,7 @@
       handleFiles(e.dataTransfer.files);
     });
     $('#browseBtn').addEventListener('click', () => $('#fileInput').click());
+    dz.addEventListener('click', e => { if (!e.target.closest('button, input, a')) $('#fileInput').click(); });
     $('#fileInput').addEventListener('change', e => {
       handleFiles(e.target.files);
       e.target.value = '';
@@ -1337,6 +1515,27 @@
       });
     });
 
+    $('#paperSizeInput').addEventListener('change', () => {
+      const preset = PAPER_SIZES[$('#paperSizeInput').value];
+      if (preset) {
+        $('#pageWInput').value = preset.w;
+        $('#pageHInput').value = preset.h;
+      }
+      syncPaperInputs();
+      scheduleRender();
+      scheduleSave();
+    });
+    ['#pageWInput', '#pageHInput'].forEach(sel => {
+      $(sel).addEventListener('input', () => { scheduleRender(); scheduleSave(); });
+      $(sel).addEventListener('change', () => {
+        const params = readParams();
+        $('#pageWInput').value = params.pageW;
+        $('#pageHInput').value = params.pageH;
+        scheduleRender();
+        scheduleSave();
+      });
+    });
+
     ['#marginInput', '#gapInput', '#rotateInput', '#labelInput', '#partNoInput', '#infoInput', '#listInput'].forEach(sel => {
       const changed = () => { scheduleRender(); scheduleSave(); };
       $(sel).addEventListener('input', changed);
@@ -1352,8 +1551,9 @@
     $('#pages').addEventListener('click', e => {
       const placed = e.target.closest('.placed-part[data-part-id]');
       if (placed) {
-        if (editorApi) editorApi.selectBackgroundInstance(Number(placed.dataset.instanceIndex) || 0);
+        const index = Number(placed.dataset.instanceIndex) || 0;
         selectPart(Number(placed.dataset.partId));
+        if (editorApi) editorApi.selectBackgroundInstance(index);
         return;
       }
       const card = e.target.closest('.page-card');
@@ -1364,8 +1564,14 @@
     });
     $('#lbClose').addEventListener('click', closeLightbox);
     $('#lightbox').addEventListener('click', e => { if (e.target.id === 'lightbox') closeLightbox(); });
+    $('#pngClose').addEventListener('click', closePngModal);
+    $('#pngModal').addEventListener('click', e => { if (e.target.id === 'pngModal') closePngModal(); });
+    $('#pngSaveAll').addEventListener('click', saveAllPng);
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && !$('#lightbox').hidden) closeLightbox();
+      if (e.key === 'Escape') {
+        if (!$('#pngModal').hidden) { closePngModal(); return; }
+        if (!$('#lightbox').hidden) closeLightbox();
+      }
       if (e.isComposing) return;
       const mod = e.ctrlKey || e.metaKey;
       if (!mod || e.altKey) return;
@@ -1397,7 +1603,7 @@
         status.hidden = false;
         status.textContent = '正在导出…';
         await window.CardExport.exportPdf(layoutCache.result, {
-          pageW: PAGE_W, pageH: PAGE_H,
+          pageW: layoutCache.params.pageW, pageH: layoutCache.params.pageH,
           margin: layoutCache.params.margin,
           showLabels: layoutCache.params.showLabels,
           showPartNo: layoutCache.params.showPartNo,
@@ -1405,12 +1611,54 @@
           showList: layoutCache.params.showList,
           parts: state.parts,
           unit: state.unit,
+          filePrefix: paperFilePrefix(layoutCache.params),
         });
         status.hidden = false;
         status.textContent = 'PDF 已生成。';
       } catch (err) {
         status.hidden = false;
         status.textContent = '生成 PDF 失败：' + (err && err.message ? err.message : err);
+      }
+    });
+
+    $('#pngBtn').addEventListener('click', async () => {
+      if (pngBusy) return;
+      const status = $('#ocrStatus');
+      const btn = $('#pngBtn');
+      const label = btn.textContent;
+      pngBusy = true;
+      btn.disabled = true;
+      btn.textContent = '正在生成 PNG…';
+      status.hidden = false;
+      status.textContent = '正在生成 PNG…';
+      try {
+        let pages, prefix;
+        if (state.svgPages.length) {
+          pages = state.svgPages;
+          prefix = '卡纸模板';
+        } else {
+          layoutCache = computeLayout();
+          if (!layoutCache.result.pages.length) { status.hidden = true; return; }
+          pages = layoutPageSvgs(layoutCache.result, layoutCache.params);
+          prefix = paperFilePrefix(layoutCache.params);
+        }
+        status.textContent = `正在生成 PNG（共 ${pages.length} 页，请稍候）…`;
+        const built = await window.CardExport.buildPngPages(pages, {
+          prefix,
+          onProgress: (done, total) => { status.textContent = `正在生成 PNG（${done}/${total} 页）…`; },
+        });
+        openPngModal(built);
+        status.textContent = `PNG 已生成，共 ${built.pages.length} 页，请在弹窗中保存。`;
+      } catch (err) {
+        status.hidden = false;
+        status.textContent = '生成 PNG 失败：' + (err && err.message ? err.message : err);
+      } finally {
+        pngBusy = false;
+        btn.textContent = label;
+        const exp = window.CardExport;
+        btn.disabled = state.svgPages.length
+          ? !(exp && exp.buildPngPages)
+          : !(exp && exp.buildPngPages && layoutCache && layoutCache.result && layoutCache.result.pages.length);
       }
     });
   }
@@ -1437,7 +1685,14 @@
     beginChange,
     endChange: before => endChange(before),
     transientChange: () => { scheduleRender(); },
-    selectBackgroundInstance: index => window.CardEditor.selectBackgroundInstance(index),
+    confirmBackgroundRemoval,
+    selectBackgroundInstance: index => {
+      const p = partById(state.selectedPartId);
+      if (!p) return;
+      p.bgSelected = clamp(Math.round(Number(index) || 0), 0, Math.max(0, (p.qty || 1) - 1));
+      scheduleSave();
+      if (editorApi) editorApi.refresh();
+    },
   };
   window.CardEditor.init(editorApi);
   ensureBackgroundMetadata();

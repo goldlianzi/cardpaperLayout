@@ -1,4 +1,4 @@
-/* A4 二维排样（MaxRects 装箱）+ 自动分页。所有单位：mm。 */
+/* 多纸张二维排样（MaxRects 装箱）+ 自动分页。所有单位：mm。 */
 (function (global) {
   'use strict';
   const EPS = 1e-6;

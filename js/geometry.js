@@ -22,7 +22,7 @@
    *   { id, type:'fold', dir:'v'|'h'|'diag', pos },
    *   { id, type:'rectHole'|'rectLine', x, y, w, h },
    *   { id, type:'slot', side, offset, depth, mouth, kind },
-   *   { id, type:'line', dir:'v'|'h', pos },
+   *   { id, type:'line', dir:'v'|'h'|'diag', pos },
    *   { id, type:'curve', points:[{x,y}, ...] },
    *   { id, type:'ring'|'roundHole', x, y, d },
    *   { id, type:'point', x, y }
@@ -178,6 +178,7 @@
         const seg = segmentPoints(f);
         if (seg) g.lines.push({ x1: seg[0].x, y1: seg[0].y, x2: seg[1].x, y2: seg[1].y });
         else if (f.dir === 'h') g.lines.push({ x1: 0, y1: f.pos, x2: W, y2: f.pos });
+        else if (f.dir === 'diag') g.lines.push({ x1: 0, y1: 0, x2: W, y2: H });
         else g.lines.push({ x1: f.pos, y1: 0, x2: f.pos, y2: H });
       } else if (f.type === 'curve') {
         const pts = curvePoints(f.points);
@@ -205,28 +206,187 @@
     return own ? Object.assign({}, p, own) : p;
   }
 
-  /** 背景图片的实际显示框（零件本地 mm）；bgX/bgY 是图片中心相对零件中心的偏移。 */
-  function backgroundBox(p) {
+  /** 背景旋转固定为 90° 的倍数，避免项目文件里出现任意角度造成预览/PDF 不一致。 */
+  function normalizeBgRotation(v) {
+    const n = Math.round((Number(v) || 0) / 90) * 90;
+    return ((n % 360) + 360) % 360;
+  }
+
+  /** 与 Office 类似的非破坏性图片效果：亮度、对比度为 -50%～+50%，黑白为 0/100%。 */
+  function backgroundFilter(p) {
+    const bright = Math.max(-50, Math.min(50, Math.round(Number(p && p.bgBrightness) || 0)));
+    const contrast = Math.max(-50, Math.min(50, Math.round(Number(p && p.bgContrast) || 0)));
+    const bits = [];
+    if (bright) bits.push(`brightness(${100 + bright}%)`);
+    if (contrast) bits.push(`contrast(${100 + contrast}%)`);
+    if (p && p.bgGray) bits.push('grayscale(100%)');
+    return bits.join(' ');
+  }
+
+  /** 背景图片的归一化裁剪框（相对完整原图，x/y/w/h 都在 0–1 之间）；没裁剪或无效时返回 null。 */
+  function normalizeBgCrop(c) {
+    if (!c || typeof c !== 'object') return null;
+    const x = Number(c.x), y = Number(c.y), w = Number(c.w), h = Number(c.h);
+    if (![x, y, w, h].every(v => isFinite(v))) return null;
+    const r4 = v => Math.round(v * 10000) / 10000;
+    const nx = r4(Math.max(0, Math.min(1, x)));
+    const ny = r4(Math.max(0, Math.min(1, y)));
+    const nw = Math.min(r4(Math.max(0, w)), r4(1 - nx));
+    const nh = Math.min(r4(Math.max(0, h)), r4(1 - ny));
+    if (!(nw >= 0.02 && nh >= 0.02)) return null;
+    if (nx <= 0.0001 && ny <= 0.0001 && nw >= 0.9999 && nh >= 0.9999) return null;
+    return { x: nx, y: ny, w: nw, h: nh };
+  }
+
+  /**
+   * 背景图片的完整绘制信息（零件本地 mm）。
+   * box 是旋转后的外接框，用于虚线边界和位置约束；drawBox 是旋转/翻转前的图片框。
+   * bgX/bgY 是图片中心相对零件中心的偏移，bgCrop 是相对完整原图的归一化裁剪框；
+   * src/srcFull 是裁剪后在原图坐标系里的取图区域（供 PDF 栅格化用），滤镜不修改原图数据。
+   */
+  function backgroundRender(p) {
     const W = Number(p.wmm) || 0, H = Number(p.hmm) || 0;
     const sw = Number(p.bgImageW) > 0 ? Number(p.bgImageW) : W;
     const sh = Number(p.bgImageH) > 0 ? Number(p.bgImageH) : H;
-    if (!(W > 0 && H > 0 && sw > 0 && sh > 0)) return { x: 0, y: 0, w: 0, h: 0 };
-    const base = p.bgFit === 'contain' ? Math.min(W / sw, H / sh) : Math.max(W / sw, H / sh);
+    const angle = normalizeBgRotation(p.bgRotate);
+    const flipH = !!p.bgFlipH, flipV = !!p.bgFlipV;
+    const filter = backgroundFilter(p);
+    const crop = normalizeBgCrop(p.bgCrop);
+    const srcFull = { w: sw, h: sh };
+    const src = crop
+      ? { x: sw * crop.x, y: sh * crop.y, w: sw * crop.w, h: sh * crop.h }
+      : { x: 0, y: 0, w: sw, h: sh };
+    if (!(W > 0 && H > 0 && sw > 0 && sh > 0)) {
+      const empty = { x: 0, y: 0, w: 0, h: 0 };
+      return { box: empty, drawBox: empty, cx: W / 2, cy: H / 2, angle, flipH, flipV, filter, transform: '', src, srcFull, cropped: !!crop, scale: 1 };
+    }
+    const turned = angle === 90 || angle === 270;
+    const fw = turned ? src.h : src.w, fh = turned ? src.w : src.h;
+    const base = p.bgFit === 'contain' ? Math.min(W / fw, H / fh) : Math.max(W / fw, H / fh);
     const scale = base * clampBgScale(p.bgScale);
-    const w = sw * scale, h = sh * scale;
-    return { x: (W - w) / 2 + (Number(p.bgX) || 0), y: (H - h) / 2 + (Number(p.bgY) || 0), w, h };
+    const dw = src.w * scale, dh = src.h * scale, bw = fw * scale, bh = fh * scale;
+    const cx = W / 2 + (Number(p.bgX) || 0), cy = H / 2 + (Number(p.bgY) || 0);
+    const box = { x: cx - bw / 2, y: cy - bh / 2, w: bw, h: bh };
+    const drawBox = { x: cx - dw / 2, y: cy - dh / 2, w: dw, h: dh };
+    const transform = (angle || flipH || flipV)
+      ? `translate(${r2(cx)} ${r2(cy)}) rotate(${angle}) scale(${flipH ? -1 : 1} ${flipV ? -1 : 1}) translate(${r2(-cx)} ${r2(-cy)})`
+      : '';
+    return { box, drawBox, cx, cy, angle, flipH, flipV, filter, transform, src, srcFull, cropped: !!crop, scale };
   }
 
+  /** 背景图片旋转后的实际外接框。 */
+  function backgroundBox(p) { return backgroundRender(p).box; }
+
+  /** 图片在零件内实际看得见的区域（外接框 ∩ 零件外框），裁剪框只能在这个范围内调整。 */
+  function backgroundVisibleBounds(p) {
+    const W = Number(p.wmm) || 0, H = Number(p.hmm) || 0;
+    const box = backgroundBox(p);
+    const x1 = Math.max(0, box.x), y1 = Math.max(0, box.y);
+    const x2 = Math.min(W, box.x + box.w), y2 = Math.min(H, box.y + box.h);
+    if (!(x2 - x1 > 1 && y2 - y1 > 1)) return null;
+    return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+  }
+
+  /** 零件本地 mm 坐标 → 完整原图归一化坐标（已考虑当前裁剪、缩放平移、旋转和翻转）。 */
+  function backgroundLocalToImage(p, lx, ly) {
+    const r = backgroundRender(p);
+    if (!(r.drawBox.w > 0 && r.drawBox.h > 0)) return null;
+    const rad = -r.angle * Math.PI / 180;
+    const cos = Math.round(Math.cos(rad)), sin = Math.round(Math.sin(rad));
+    const dx = lx - r.cx, dy = ly - r.cy;
+    let rx = dx * cos - dy * sin, ry = dx * sin + dy * cos;
+    if (r.flipH) rx = -rx;
+    if (r.flipV) ry = -ry;
+    const u = rx / r.drawBox.w + 0.5, v = ry / r.drawBox.h + 0.5;
+    const crop = normalizeBgCrop(p.bgCrop);
+    const cx = crop ? crop.x : 0, cy = crop ? crop.y : 0, cw = crop ? crop.w : 1, ch = crop ? crop.h : 1;
+    return { x: cx + u * cw, y: cy + v * ch };
+  }
+
+  /** 背景图片的 SVG 片段（不含零件外轮廓裁切）：未裁剪时直接画 <image>，裁剪后嵌套 <svg> 的 viewBox 只取原图的裁剪区域。 */
+  function backgroundImageSvg(p, attrs) {
+    const render = backgroundRender(p), box = render.drawBox, src = render.src;
+    const href = String(p.bgImage || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+    const extra = attrs ? ' ' + attrs : '';
+    const tf = render.transform ? ` transform="${render.transform}"` : '';
+    const style = render.filter ? ` style="filter:${render.filter}"` : '';
+    if (!render.cropped) {
+      return `<image${extra} href="${href}" x="${r2(box.x)}" y="${r2(box.y)}" width="${r2(box.w)}" height="${r2(box.h)}"${tf}${style}/>`;
+    }
+    return `<g${tf}><svg${extra} x="${r2(box.x)}" y="${r2(box.y)}" width="${r2(box.w)}" height="${r2(box.h)}" viewBox="${r2(src.x)} ${r2(src.y)} ${r2(src.w)} ${r2(src.h)}" preserveAspectRatio="none"><image href="${href}" x="0" y="0" width="${r2(render.srcFull.w)}" height="${r2(render.srcFull.h)}"${style}/></svg></g>`;
+  }
+
+  /** 自由裁剪：允许图片任意留边或裁掉某一边，只避免把图片完全拖出零件。 */
   function clampBackground(p) {
     const box = backgroundBox(Object.assign({}, p, { bgX: 0, bgY: 0 }));
-    const lx = Math.abs(box.w - p.wmm) / 2, ly = Math.abs(box.h - p.hmm) / 2;
+    const W = Number(p.wmm) || 0, H = Number(p.hmm) || 0;
+    const keepX = Math.min(1, box.w / 2), keepY = Math.min(1, box.h / 2);
+    const lx = Math.max(0, (W + box.w) / 2 - keepX);
+    const ly = Math.max(0, (H + box.h) / 2 - keepY);
     const round = v => Math.round(v * 100) / 100;
     p.bgX = round(Math.max(-lx, Math.min(lx, Number(p.bgX) || 0)));
     p.bgY = round(Math.max(-ly, Math.min(ly, Number(p.bgY) || 0)));
   }
 
+  /**
+   * 数量或单块删除时，从所选块开始删除，其余块连同逐块背景依次前移。
+   * plan 基于删除前的块数和所选位置计算，供“先确认再应用”和实际应用共用。
+   */
+  function planQuantityBackgrounds(p, fromQty, toQty, selectedIndex) {
+    const from = Math.max(0, Math.min(500, Math.round(Number(fromQty) || 0)));
+    const to = Math.max(0, Math.min(500, Math.round(Number(toQty) || 0)));
+    const removeCount = Math.max(0, from - to);
+    const remainingOriginal = Array.from({ length: from }, (_, i) => i);
+    let pos = Math.max(0, Math.min(Math.max(0, from - 1), Math.round(Number(selectedIndex) || 0)));
+    const removed = [];
+    for (let n = 0; n < removeCount; n++) {
+      const at = Math.min(pos, remainingOriginal.length - 1);
+      if (at < 0) break;
+      removed.push(remainingOriginal.splice(at, 1)[0]);
+    }
+    const own = p && p.bgInstances && typeof p.bgInstances === 'object' ? p.bgInstances : null;
+    const customRemoved = own
+      ? removed.filter(i => Object.prototype.hasOwnProperty.call(own, i))
+      : [];
+    const selected = to > from
+      ? Math.max(0, Math.min(Math.max(0, to - 1), Math.round(Number(selectedIndex) || 0)))
+      : Math.max(0, Math.min(Math.max(0, remainingOriginal.length - 1), pos));
+    return {
+      fromQty: from, toQty: to, removeCount,
+      removed, removedSorted: removed.slice().sort((a, b) => a - b),
+      customRemoved: customRemoved.slice().sort((a, b) => a - b),
+      remainingOriginal, selectedIndex: selected,
+    };
+  }
+
+  function applyQuantityBackgrounds(p, fromQty, toQty, selectedIndex, plan) {
+    if (!p) return null;
+    const from = Math.max(0, Math.min(500, Math.round(Number(fromQty) || 0)));
+    const to = Math.max(0, Math.min(500, Math.round(Number(toQty) || 0)));
+    const chosen = plan || planQuantityBackgrounds(p, from, to, selectedIndex);
+    if (to >= from) {
+      // 增加或保持数量：不移动已有逐块背景，保留历史上暂存的覆盖项。
+      p.qty = to;
+      p.bgSelected = Math.max(0, Math.min(Math.max(0, to - 1), Math.round(Number(selectedIndex) || 0)));
+      return chosen;
+    }
+    if (p.bgInstances && typeof p.bgInstances === 'object') {
+      const next = {};
+      for (const key of Object.keys(p.bgInstances)) {
+        const oldIndex = Number(key);
+        if (!Number.isInteger(oldIndex)) continue;
+        const newIndex = chosen.remainingOriginal.indexOf(oldIndex);
+        if (newIndex >= 0) next[newIndex] = p.bgInstances[key];
+      }
+      p.bgInstances = next;
+    }
+    p.qty = to;
+    p.bgSelected = chosen.selectedIndex;
+    return chosen;
+  }
+
   const FEATURE_NAMES = {
-    fold: '折痕', rectHole: '矩形', rectLine: '矩形', slot: '卡口', line: '定位线',
+    fold: '直线', rectHole: '矩形', rectLine: '矩形', slot: '卡口', line: '直线',
     ring: '圆形', roundHole: '圆形', curve: '曲线', point: '定位点',
   };
   function featureName(f) { return FEATURE_NAMES[f && f.type] || '元素'; }
@@ -258,5 +418,5 @@
     return bits.join('·');
   }
 
-  global.CardGeometry = { ensureFeatures, cloneFeatures, geometry, slotSegments, curveInfo, curvePathD, sampleCurve, makeFeature, newId, featureName, brief, backgroundFor, backgroundBox, clampBackground, clampBgScale, BG_SCALE_MIN, BG_SCALE_MAX, clone };
+  global.CardGeometry = { ensureFeatures, cloneFeatures, geometry, slotSegments, curveInfo, curvePathD, sampleCurve, makeFeature, newId, featureName, brief, backgroundFor, backgroundBox, backgroundRender, backgroundFilter, normalizeBgRotation, normalizeBgCrop, backgroundVisibleBounds, backgroundLocalToImage, backgroundImageSvg, clampBackground, clampBgScale, planQuantityBackgrounds, applyQuantityBackgrounds, BG_SCALE_MIN, BG_SCALE_MAX, clone };
 })(window);

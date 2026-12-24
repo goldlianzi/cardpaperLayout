@@ -1,4 +1,4 @@
-/* 用 jsPDF 生成 1:1 的 A4 PDF。内部坐标是 mm，PDF 用 pt 绘制。 */
+/* 用 jsPDF 生成所选纸张的 1:1 PDF。内部坐标是 mm，PDF 用 pt 绘制。 */
 (function (global) {
   'use strict';
   const PT_PER_MM = 72 / 25.4;
@@ -167,6 +167,8 @@
     const nums = [...groups.keys()].sort((a, b) => a - b);
 
     const PW = 210, PH = 297, ML = 16, MR = 16, BOT = 20;
+    const pageW = opts && opts.pageW > 0 ? opts.pageW : PW;
+    const pageH = opts && opts.pageH > 0 ? opts.pageH : PH;
     const COL = { label: 16, name: 40, dim: 98, qty: 128, fold: 142, group: 171 };
     const W = { label: 23, name: 56, dim: 28, qty: 13, fold: 27, group: 24 };
     const lineH = 5.6;
@@ -174,7 +176,7 @@
     let page = null, y = 0;
 
     const newPage = cont => {
-      page = { lines: [] };
+      page = { lines: [], wmm: pageW, hmm: pageH };
       pages.push(page);
       page.lines.push({ text: cont ? '零件清单（续）' : '零件清单（核对用）', x: ML, y: 22, size: 7, bold: true, color: '#2b3442' });
       if (!cont) {
@@ -222,27 +224,35 @@
 
   function drawListPage(doc, lp) {
     const scale = 10; // px/mm ≈ 254dpi
+    const pageW = lp.wmm || 210, pageH = lp.hmm || 297;
+    const fitScale = Math.min(pageW / 210, pageH / 297);
+    const ox = (pageW - 210 * fitScale) / 2, oy = (pageH - 297 * fitScale) / 2;
     const cv = document.createElement('canvas');
-    cv.width = Math.round(210 * scale);
-    cv.height = Math.round(297 * scale);
+    cv.width = Math.round(pageW * scale);
+    cv.height = Math.round(pageH * scale);
     const ctx = cv.getContext('2d');
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.translate(ox * scale, oy * scale);
+    ctx.scale(fitScale, fitScale);
     ctx.textBaseline = 'alphabetic';
     for (const ln of lp.lines) {
       ctx.font = (ln.bold ? '600 ' : '') + (ln.size * scale).toFixed(1) + 'px ' + LEGEND_FONT;
       ctx.fillStyle = ln.color || '#3f4a5a';
       ctx.fillText(ln.text, ln.x * scale, ln.y * scale);
     }
-    doc.addImage(cv.toDataURL('image/png'), 'PNG', 0, 0, P(210), P(297), undefined, 'FAST');
+    doc.addImage(cv.toDataURL('image/png'), 'PNG', 0, 0, P(pageW), P(pageH), undefined, 'FAST');
   }
 
   /** 自动文件名：前缀-年月日-时分秒.pdf，避免多次导出重名覆盖。 */
-  function autoName(prefix) {
+  function fileStamp() {
     const d = new Date();
     const p = n => String(n).padStart(2, '0');
-    return `${prefix}-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}` +
-      `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.pdf`;
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}` +
+      `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  }
+  function autoName(prefix) {
+    return `${prefix}-${fileStamp()}.pdf`;
   }
 
   /** 从共享几何绘制全部内部元素。it.rotated 时统一做 90° 坐标变换。 */
@@ -384,13 +394,21 @@
     traceOuter(ctx, p);
     ctx.clip();
     const sw = img.naturalWidth || img.width, sh = img.naturalHeight || img.height;
-    const box = global.CardGeometry.backgroundBox(Object.assign({}, p, {
+    const render = global.CardGeometry.backgroundRender(Object.assign({}, p, {
       bgImageW: p.bgImageW || sw,
       bgImageH: p.bgImageH || sh,
     }));
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, box.x, box.y, box.w, box.h);
+    ctx.filter = render.filter || 'none';
+    ctx.translate(render.cx, render.cy);
+    ctx.rotate(render.angle * Math.PI / 180);
+    ctx.scale(render.flipH ? -1 : 1, render.flipV ? -1 : 1);
+    // 裁剪后的图片只取原图 src 子区域；src 坐标按 bgImageW/H 记录，实际图片可能尺寸不同，按比例换算
+    const src = render.src || { x: 0, y: 0, w: sw, h: sh };
+    const full = render.srcFull || { w: sw, h: sh };
+    const fx = full.w > 0 ? sw / full.w : 1, fy = full.h > 0 ? sh / full.h : 1;
+    ctx.drawImage(img, src.x * fx, src.y * fy, src.w * fx, src.h * fy, -render.drawBox.w / 2, -render.drawBox.h / 2, render.drawBox.w, render.drawBox.h);
     return canvas;
   }
 
@@ -488,21 +506,23 @@
     doc.addImage(cv.toDataURL('image/png'), 'PNG', 0, 0, P(pw), P(ph), undefined, 'FAST');
   }
 
-  function drawRuler(doc, margin, pageH) {
+  function drawRuler(doc, margin, pageW, pageH) {
     const y = pageH - margin / 2;
+    const length = pageW - margin * 2 >= 150 ? 100 : (pageW - margin * 2 >= 90 ? 50 : 20);
+    const step = length / 10;
     doc.setDrawColor(40, 40, 40);
     doc.setLineWidth(P(0.18));
-    doc.line(P(margin), P(y), P(margin + 100), P(y));
+    doc.line(P(margin), P(y), P(margin + length), P(y));
     for (let i = 0; i <= 10; i++) {
-      const xx = margin + i * 10;
+      const xx = margin + i * step;
       const len = i % 5 === 0 ? 2.2 : 1.4;
       doc.line(P(xx), P(y), P(xx), P(y + len));
     }
     doc.setFontSize(6);
     doc.setTextColor(60, 60, 60);
     doc.text('0', P(margin), P(y - 1.2));
-    doc.text('50', P(margin + 50), P(y - 1.2), { align: 'center' });
-    doc.text('100 mm', P(margin + 100), P(y - 1.2), { align: 'center' });
+    doc.text(String(length / 2), P(margin + length / 2), P(y - 1.2), { align: 'center' });
+    doc.text(length + ' mm', P(margin + length), P(y - 1.2), { align: 'center' });
   }
 
   /**
@@ -516,8 +536,10 @@
     if (!layout || !layout.pages.length) throw new Error('没有可导出的页面');
     await prepareBackgrounds(layout);
 
-    const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait' });
-    const pageW = opts.pageW, pageH = opts.pageH, margin = opts.margin;
+    const pageW = opts.pageW || 210, pageH = opts.pageH || 297, margin = opts.margin;
+    const pageFormat = [P(pageW), P(pageH)];
+    const orientation = pageW > pageH ? 'landscape' : 'portrait';
+    const doc = new jsPDF({ unit: 'pt', format: pageFormat, orientation });
     const listPages = opts.showList ? buildListPages(opts.parts || [], opts) : [];
     const totalPages = layout.pages.length + listPages.length;
 
@@ -529,7 +551,7 @@
     }
 
     layout.pages.forEach((pg, idx) => {
-      if (idx > 0) doc.addPage('a4', 'portrait');
+      if (idx > 0) doc.addPage(pageFormat, orientation);
       doc.setDrawColor(30, 30, 30);
       doc.setLineWidth(P(0.22));
       const overlay = hasCjkLabels(pg, opts);
@@ -539,7 +561,7 @@
         const lg = legendFor(pg, opts);
         if (lg) drawLegend(doc, lg);
       }
-      drawRuler(doc, margin, pageH);
+      drawRuler(doc, margin, pageW, pageH);
 
       const g = pg.group || '';
       const gPrefix = groupOrder.length > 1 && g
@@ -553,7 +575,7 @@
     });
 
     for (const lp of listPages) {
-      doc.addPage('a4', 'portrait');
+      doc.addPage(pageFormat, orientation);
       drawListPage(doc, lp);
     }
     return doc;
@@ -561,7 +583,7 @@
 
   async function exportPdf(layout, opts) {
     const doc = await buildPdf(layout, opts);
-    doc.save((opts && opts.fileName) || autoName('卡纸A4'));
+    doc.save((opts && opts.fileName) || autoName((opts && opts.filePrefix) || '卡纸A4'));
     return doc;
   }
 
@@ -580,9 +602,23 @@
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('SVG 渲染失败，请检查代码是否完整'));
+      img.onerror = () => reject(new Error('页面渲染失败，请重试'));
       img.src = src;
     });
+  }
+
+  /** 用 Blob URL 承载整页 SVG，避免背景图较大时 data URL 过长。 */
+  async function loadSvgImage(svgStr) {
+    let url = '';
+    try {
+      url = URL.createObjectURL(new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' }));
+      return await loadImage(url);
+    } catch (err) {
+      if (url) throw err;
+      return loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgStr));
+    } finally {
+      if (url) URL.revokeObjectURL(url);
+    }
   }
 
   /** 把根节点宽高改成目标像素，保留 viewBox 精确映射，保证 1:1。 */
@@ -610,29 +646,104 @@
     const wpx = Math.max(1, Math.round(page.wmm * dpi / 25.4));
     const hpx = Math.max(1, Math.round(page.hmm * dpi / 25.4));
     const str = svgWithPixelSize(page.svg, wpx, hpx, page.wmm, page.hmm);
-    const img = await loadImage('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(str));
+    const img = await loadSvgImage(str);
     const canvas = document.createElement('canvas');
     canvas.width = wpx;
     canvas.height = hpx;
     const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, wpx, hpx);
     ctx.drawImage(img, 0, 0, wpx, hpx);
     return canvas;
   }
 
+  /* ---------------- PNG 导出（每页一张当前纸张的白底图） ---------------- */
+  const PNG_DPI = 300;
+  const PNG_MAX_PIXELS = 16e6; // 兼顾手机浏览器 Canvas 内存上限
+  const PNG_MAX_SIDE = 4096;
+
+  /** 默认 300dpi；超大 SVG 模板自动降档，保证能稳定生成。 */
+  function pickPngDpi(wmm, hmm, wanted) {
+    const base = Number(wanted) > 0 ? Number(wanted) : PNG_DPI;
+    for (const dpi of [base, 300, 250, 200, 160, 128, 96, 72]) {
+      if (dpi > base) continue;
+      const wpx = wmm * dpi / 25.4, hpx = hmm * dpi / 25.4;
+      if (Math.max(wpx, hpx) <= PNG_MAX_SIDE && wpx * hpx <= PNG_MAX_PIXELS) return dpi;
+    }
+    return 72;
+  }
+
+  function canvasToBlob(canvas) {
+    return new Promise((resolve, reject) => {
+      if (canvas.toBlob) {
+        canvas.toBlob(blob => {
+          if (blob) resolve(blob);
+          else reject(new Error('PNG 编码失败，请重试'));
+        }, 'image/png');
+        return;
+      }
+      try {
+        const bin = atob(canvas.toDataURL('image/png').split(',')[1]);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        resolve(new Blob([bytes], { type: 'image/png' }));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
   /**
-   * 把 SVG 模板页按原尺寸（1:1）画进 A4 PDF，每段 SVG 一页。
+   * 把页面 SVG 渲染成 PNG（不触发下载）。
+   * @param {Array} pages [{ svg, wmm, hmm }]
+   * @param {Object} opts { prefix, dpi, onProgress }
+   * @returns {Promise<{ prefix, stamp, pages: [{ blob, fileName, width, height, dpi }] }>}
+   */
+  async function buildPngPages(pages, opts) {
+    if (!pages || !pages.length) throw new Error('没有可导出的页面');
+    const options = opts || {};
+    const prefix = options.prefix || '卡纸A4';
+    const wanted = Number(options.dpi) || PNG_DPI;
+    const stamp = fileStamp();
+    const pad = String(pages.length).length;
+    const out = [];
+    for (let i = 0; i < pages.length; i++) {
+      const pg = pages[i];
+      const dpi = pickPngDpi(pg.wmm, pg.hmm, wanted);
+      const canvas = await rasterizeSvgPage(pg, dpi);
+      const blob = await canvasToBlob(canvas);
+      const width = canvas.width, height = canvas.height;
+      canvas.width = 1;
+      canvas.height = 1;
+      out.push({
+        blob, width, height, dpi,
+        fileName: pages.length === 1
+          ? `${prefix}-${stamp}.png`
+          : `${prefix}-${stamp}-${String(i + 1).padStart(pad, '0')}.png`,
+      });
+      if (typeof options.onProgress === 'function') options.onProgress(i + 1, pages.length);
+    }
+    return { prefix, stamp, pages: out };
+  }
+
+  /**
+   * 把 SVG 模板页按各自原尺寸（1:1）画进 PDF，每段 SVG 一页。
    * @param {Array} pages [{ svg, wmm, hmm }]
    */
   async function exportSvgPdf(pages) {
     const jsPDF = global.jspdf && global.jspdf.jsPDF;
     if (!jsPDF) throw new Error('PDF 库未加载，请检查网络后刷新重试');
     if (!pages || !pages.length) throw new Error('没有可导出的页面');
-    const doc = new jsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait' });
+    const first = pages[0];
+    const doc = new jsPDF({
+      unit: 'pt', format: [P(first.wmm), P(first.hmm)],
+      orientation: first.wmm > first.hmm ? 'landscape' : 'portrait',
+    });
     for (let i = 0; i < pages.length; i++) {
       const pg = pages[i];
-      if (i > 0) doc.addPage('a4', 'portrait');
+      if (i > 0) doc.addPage([P(pg.wmm), P(pg.hmm)], pg.wmm > pg.hmm ? 'landscape' : 'portrait');
       const canvas = await rasterizeSvgPage(pg, pickDpi(pg.wmm, pg.hmm));
       doc.addImage(canvas.toDataURL('image/png'), 'PNG', 0, 0, P(pg.wmm), P(pg.hmm), undefined, 'FAST');
     }
@@ -640,5 +751,5 @@
     return doc;
   }
 
-  global.CardExport = { exportPdf, buildPdf, exportSvgPdf, legendFor, buildListPages };
+  global.CardExport = { exportPdf, buildPdf, exportSvgPdf, legendFor, buildListPages, buildPngPages, PNG_DPI };
 })(window);
